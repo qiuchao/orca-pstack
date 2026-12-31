@@ -119,6 +119,45 @@ class BotCLI(unittest.TestCase):
         self.assertEqual(self.invoke(*args, "--execute", rc=1)["status"], "duplicate")
         self.assertEqual(len(self.orca.starts), 1)
 
+    def test_disable_during_model_lookup_blocks_initial_start_and_recovery(self):
+        self.orca.outcomes = ["failed", "ready"]
+
+        def disable(command, result):
+            if command == "models":
+                write(self.marker, {"enabled": False})
+
+        args = ("dispatch", "--role", "bug-fix", "--spec", "verify", "--execute")
+        self.orca.change = disable
+        blocked = self.invoke(*args, rc=1)
+        self.assertEqual(self.orca.starts, [])
+        self.assertEqual(blocked["attempts"], [])
+        write(self.marker, {"enabled": True})
+        self.orca.change = lambda *args: None
+        started = self.invoke(*args, rc=1)
+        self.assertEqual(started["status"], "start_failed")
+        self.orca.change = disable
+        retry = ("recover", "--job-id", started["job_id"], "--execute")
+        self.assertEqual(len(self.invoke(*retry, rc=1)["attempts"]), 1)
+        self.assertEqual(len(self.orca.starts), 1)
+        write(self.marker, {"enabled": True})
+        self.orca.change = lambda *args: None
+        self.assertEqual(self.invoke(*retry)["route"], ROUTES[1])
+
+    def test_execution_checks_the_previewed_routes(self):
+        args = ("dispatch", "--role", "bug-fix", "--spec", "review")
+        write(self.models, {"roles": {"bug-fix": {"primary": ROUTES[0], "fallbacks": []}}})
+        preview = self.invoke(*args)
+        write(self.models, {"roles": {"bug-fix": {"primary": ROUTES[1], "fallbacks": []}}})
+        current = self.invoke(*args)
+        self.assertEqual(current["job_id"], preview["job_id"])
+        self.assertNotEqual(current.get("preview_id"), preview.get("preview_id"))
+        rejected = self.invoke(*args, "--execute", "--preview-id", preview["preview_id"], rc=1)
+        self.assertEqual(rejected["reason"], "preview_mismatch")
+        self.assertEqual(self.orca.starts, [])
+        receipt = self.invoke(*args, "--execute", "--preview-id", current["preview_id"])
+        self.assertEqual(receipt["route"], ROUTES[1])
+        self.assertEqual(len(self.orca.starts), 1)
+
     def test_exclude_author_and_fail_closed(self):
         args = ("resolve", "--role", "arena cross-judge pool")
         self.assertIn("--author-vendor", self.invoke(*args, rc=1)["reason"])

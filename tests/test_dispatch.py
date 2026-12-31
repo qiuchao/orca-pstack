@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from orca_pstack import dispatch as backend
 from orca_pstack.dispatch import dispatch, recover
 
 
@@ -126,6 +127,10 @@ class DispatchTests(unittest.TestCase):
         root = tempfile.TemporaryDirectory(dir=tmp)
         self.addCleanup(root.cleanup)
         project = Path(root.name).resolve()
+        (project / ".git").mkdir()
+        self.marker = project / ".pstack/project.json"
+        self.marker.parent.mkdir()
+        self.marker.write_text('{"enabled": true}')
         self.worker = project / "release" / "worker.md"
         self.worker.parent.mkdir()
         self.worker.write_text("worker", encoding="utf-8")
@@ -150,6 +155,92 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(result["status"], "dry_run")
         self.assertEqual(self.orca.calls, ["show", "installed", "models"])
         self.assertFalse(self.args["state_dir"].exists())
+
+    def test_direct_dispatch_requires_enabled_exact_root(self):
+        self.marker.write_text('{"enabled": false}')
+        with self.subTest("disabled"):
+            self.assertEqual(self.submit()["status"], "blocked")
+        self.marker.unlink()
+        with self.subTest("missing"):
+            self.assertEqual(self.submit()["status"], "blocked")
+        self.marker.write_text('{"enabled": true}')
+        with self.subTest("subdirectory"):
+            self.assertEqual(self.submit(project=self.worker.parent)["status"], "blocked")
+        self.assertEqual(self.orca.calls, [])
+        self.assertEqual(self.submit()["status"], "ready")
+
+    def test_direct_recovery_rechecks_opt_in_and_preserves_attempts(self):
+        self.orca.outcomes = ["failed", "ready"]
+        job = self.submit()
+        self.orca.calls.clear()
+        self.marker.unlink()
+        refused = self.resume(job)
+        self.assertEqual(self.orca.calls, [])
+        self.assertEqual(refused["status"], "blocked")
+        self.assertEqual(len(refused["attempts"]), 1)
+        self.marker.write_text('{"enabled": true}')
+        self.assertEqual(self.resume(job)["status"], "ready")
+
+    def test_disable_during_primary_retry_and_fallback_preflight(self):
+        self.orca.outcomes = ["failed", "ready"]
+        job = self.submit()
+
+        def disable(command, result):
+            if command == "models":
+                self.marker.write_text('{"enabled": false}')
+
+        self.orca.change = disable
+        for cause in (job["dispatch_id"], None):
+            self.marker.write_text('{"enabled": true}')
+            refused = self.resume(job, cause_changed_for=cause)
+            self.assertEqual(len(self.orca.starts), 1)
+            self.assertEqual(refused["status"], "blocked")
+            self.assertEqual(len(refused["attempts"]), 1)
+        self.orca.change = lambda *args: None
+        self.marker.write_text('{"enabled": true}')
+        self.assertEqual(self.resume(job)["route"], ROUTES[1])
+
+    def test_disable_after_reservation_leaves_no_phantom_attempt(self):
+        self.orca.outcomes = ["failed", "ready"]
+        save = backend._save
+
+        def disable(path, job):
+            save(path, job)
+            if job["status"] == "transport_unknown":
+                self.marker.write_text('{"enabled": false}')
+
+        with patch.object(backend, "_save", disable):
+            self.assertEqual(self.submit()["attempts"], [])
+        self.assertEqual(self.orca.starts, [])
+        self.marker.write_text('{"enabled": true}')
+        job = self.submit()
+        self.assertEqual(job["status"], "start_failed")
+        with patch.object(backend, "_save", disable):
+            self.assertEqual(len(self.resume(job)["attempts"]), 1)
+        self.assertEqual(len(self.orca.starts), 1)
+        self.marker.write_text('{"enabled": true}')
+        self.assertEqual(self.resume(job)["status"], "ready")
+
+    def test_preview_binds_order_and_live_selection_separately_from_job_id(self):
+        preview = dispatch(**self.args)
+        self.assertEqual(preview["status"], "dry_run")
+        for options in (dict(routes=[ROUTES[0], *reversed(ROUTES[1:])]),
+                        dict(item=4), dict(replay_safe=True), dict(spec=self.args["spec"] + "!")):
+            rejected = self.submit(preview_id=preview["preview_id"], **options)
+            self.assertEqual(rejected["reason"], "preview_mismatch")
+
+        def lose_primary(command, row):
+            if command == "models" and row["agent"] == ROUTES[0]["agent"]:
+                row["models"] = []
+
+        self.orca.change = lose_primary
+        self.assertEqual(self.submit(preview_id=preview["preview_id"])["reason"], "preview_mismatch")
+        self.assertEqual(self.orca.starts, [])
+        revised = dispatch(**self.args)
+        self.assertEqual(revised["job_id"], preview["job_id"])
+        self.assertNotEqual(revised["preview_id"], preview["preview_id"])
+        self.assertEqual(self.submit(preview_id=revised["preview_id"])["route"], ROUTES[1])
+        self.assertEqual(self.submit()["status"], "duplicate")
 
     def test_target_and_input_rejections(self):
         for args in [dict(spec="Read worker.md before anything else."), dict(routes=[]),

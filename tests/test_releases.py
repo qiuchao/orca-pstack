@@ -52,7 +52,9 @@ def archive(files):
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
-        work = tempfile.TemporaryDirectory()
+        scratch = ROOT / ".harness" / "tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+        work = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(work.cleanup)
         self.source = Path(work.name) / "source"
         self.source.mkdir()
@@ -129,9 +131,16 @@ class ReleaseTests(Sandbox):
             "orca_pstack/__init__.py": b"",
             "orca_pstack/__main__.py": b"raise AssertionError('must never run')\n",
             "orca_pstack/releases.py": b"# example\n",
+            "orca_pstack/runtime.py": b"# runtime\n",
+            "orca_pstack/policy.py": b"# policy\n",
+            "orca_pstack/dispatch.py": b"# dispatch\n",
+            "orca_pstack/_dispatch_cli.py": b"# cli\n",
             "orca_pstack/__pycache__/local.pyc": b"cache",
             "config/defaults.json": b"{}",
+            "config/models.json": b"{}",
             "adapters/orca/guide.md": b"Original",
+            "adapters/orca/runtime.md": b"Runtime",
+            "adapters/orca/bot.md": b"Bot",
             "ignored/local.txt": b"outside release",
         }.items():
             path = self.source / name
@@ -194,11 +203,33 @@ class ReleaseTests(Sandbox):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 releases.install(self.source, self.home)
             path.write_bytes(original)
-        self.guide.unlink()
+        for guide in self.guide.parent.iterdir():
+            guide.unlink()
         with self.assertRaisesRegex(ValueError, "Empty release component"):
             releases.install(self.source, self.home)
         self.assertEqual(releases.current(self.home), first)
         self.assertEqual(list(first.parent.iterdir()), [first])
+
+    def test_missing_runtime_files_never_activate_or_advance_history(self):
+        first = releases.install(self.source, self.home)
+        self.guide.write_bytes(b"Updated")
+        second = releases.install(self.source, self.home)
+        state = self.home / "state.json"
+        history = state.read_bytes()
+        for name in ("orca_pstack/runtime.py", "adapters/orca/runtime.md", "adapters/orca/bot.md",
+                     "orca_pstack/policy.py", "orca_pstack/dispatch.py", "orca_pstack/_dispatch_cli.py",
+                     "config/models.json"):
+            entry = self.source / name
+            original = entry.read_bytes()
+            entry.unlink()
+            for target in (self.home, self.home.parent / "new install"):
+                with self.subTest(name=name, target=target), self.assertRaisesRegex(ValueError, name):
+                    releases.install(self.source, target)
+            entry.write_bytes(original)
+        self.assertEqual(state.read_bytes(), history)
+        self.assertEqual(releases.current(self.home), second)
+        self.assertEqual(releases.install(self.source, self.home), second)
+        self.assertEqual(releases.rollback(self.home), first)
 
     def test_corrupt_installed_content_blocks_reuse_and_rollback(self):
         first = releases.install(self.source, self.home)
