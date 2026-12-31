@@ -63,8 +63,8 @@ def fetch(commit: str) -> tuple[dict[str, bytes], dict]:
 
 
 def publish(root: Path, files: dict[str, bytes], lock: dict) -> None:
-    stage = root / ".harness/tmp/pstack-sync"
-    stage.mkdir(parents=True)  # Exclusive across syncs. An interrupted sync keeps its backup here.
+    stage = root / ".pstack-sync"
+    stage.mkdir()  # Exclusive across syncs. An interrupted sync keeps its backup here.
     backup = stage / "previous"
     target = root / UPSTREAM
     try:

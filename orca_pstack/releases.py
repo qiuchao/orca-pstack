@@ -2,9 +2,13 @@
 
 import hashlib
 import json
+import os
 import re
 import stat
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 
 UPSTREAM = "upstream/pstack"
@@ -33,13 +37,15 @@ def _read(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _files(directory: Path) -> dict[str, bytes]:
+def _files(directory: Path, *, package: bool = False) -> dict[str, bytes]:
     if not stat.S_ISDIR(_mode(directory)):
         raise ValueError(f"Expected a directory: {directory}")
     files = {}
     for path in directory.iterdir():
+        if package and (path.name == "__pycache__" or path.suffix == ".pyc"):
+            continue
         if stat.S_ISDIR(_mode(path)):
-            for name, data in _files(path).items():
+            for name, data in _files(path, package=package).items():
                 files[f"{path.name}/{name}"] = data
         else:
             files[path.name] = _read(path)
@@ -104,7 +110,10 @@ def upstream_lock(files: dict[str, bytes], commit: str, executables: list[str]) 
         if not content or (marker and marker not in content.splitlines()):
             raise ValueError(f"Missing or incompatible upstream entry: {name}")
     license_text = files.get("LICENSE", b"")
-    if not license_text.startswith(b"MIT License\n") or b"Permission is hereby granted" not in license_text:
+    if (
+        not license_text.startswith(b"MIT License\n")
+        or b"Permission is hereby granted" not in license_text
+    ):
         raise ValueError("Expected pstack's MIT license")
     version = None
     for name in ("plugin.json", ".cursor-plugin/plugin.json"):
@@ -153,3 +162,148 @@ def _write(directory: Path, files: dict[str, bytes], executables: list[str]) -> 
             stream.write(data)
         if name in executables:
             path.chmod(0o755)
+
+
+_COMPONENTS = ("orca_pstack", "config", "adapters/orca")
+_VERSION = re.compile("[0-9a-f]{64}")
+
+
+class _Release(NamedTuple):
+    files: dict[str, bytes]
+    executables: list[str]
+    version: str
+
+
+def _snapshot(source: Path) -> _Release:
+    _mode(source)
+    files, lock = _upstream(source)
+    _mode(source / "adapters")
+    for component in _COMPONENTS:
+        contents = _files(source / component, package=component == "orca_pstack")
+        if not contents:
+            raise ValueError(f"Empty release component: {component}")
+        for name, data in contents.items():
+            path = f"{component}/{name}"
+            if component == "orca_pstack" and name.endswith(".py"):
+                try:
+                    compile(data, path, "exec", dont_inherit=True)
+                except SyntaxError as error:
+                    raise ValueError(f"Invalid Python in {path}: {error}") from error
+            if component == "config" and name.endswith(".json"):
+                json.loads(data.decode("utf-8"))
+            files[path] = data
+    for name in ("__init__.py", "__main__.py", "releases.py"):
+        if f"orca_pstack/{name}" not in files:
+            raise ValueError(f"Missing package entry: orca_pstack/{name}")
+    if os.path.lexists(source / "LICENSE"):
+        files["LICENSE"] = _read(source / "LICENSE")
+    version = _digest(files)
+    if source.parent.name == "versions" and _VERSION.fullmatch(source.name) and source.name != version:
+        raise ValueError(f"Installed release content does not match its ID: {source}")
+    return _Release(files, [f"{UPSTREAM}/{name}" for name in lock["executables"]], version)
+
+
+def verify(source: Path) -> None:
+    """Check release compatibility and verify the identity of an installed version."""
+    _snapshot(Path(os.path.abspath(source)))
+
+
+@contextmanager
+def _locked(home: Path):
+    # Keep the same inode across writers. The OS releases the lock on process exit.
+    _mode(home)
+    path = home / ".release.lock"
+    if os.path.lexists(path):
+        _mode(path)
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def _history(home: Path) -> list[str]:
+    path = home / "state.json"
+    if not os.path.lexists(path):
+        return []
+    history = _json(_read(path), path.name).get("history")
+    if not isinstance(history, list) or not history or not all(
+        isinstance(item, str) and _VERSION.fullmatch(item) for item in history
+    ):
+        raise ValueError(f"Invalid release history: {path}")
+    return history
+
+
+def _save(home: Path, history: list[str]) -> None:
+    with tempfile.TemporaryDirectory(dir=home, prefix=".state-") as temp:
+        path = Path(temp) / "state.json"
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump({"history": history}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(path, home / "state.json")
+
+
+def install(source: Path, home: Path) -> Path:
+    """Install or update from a trusted local checkout and return a stable release root."""
+    source = Path(os.path.abspath(source))
+    home = Path(os.path.abspath(home))
+    if home == source or any(home.is_relative_to(source / part) for part in (*_COMPONENTS, UPSTREAM)):
+        raise ValueError("Choose an installation home outside the release components")
+    files, executables, version = _snapshot(source)
+    home.mkdir(parents=True, exist_ok=True)
+    _mode(home)
+    versions = home / "versions"
+    versions.mkdir(exist_ok=True)
+    _mode(versions)
+    target = versions / version
+    with tempfile.TemporaryDirectory(dir=versions, prefix=".install-") as temp:
+        staged = Path(temp) / "release"
+        if not os.path.lexists(target):
+            _write(staged, files, executables)
+            if _snapshot(staged).version != version:
+                raise ValueError("Incomplete release staging")
+        with _locked(home):
+            history = _history(home)
+            if os.path.lexists(target):
+                verify(target)
+            else:
+                staged.rename(target)
+            if not history or history[-1] != version:
+                _save(home, [*history, version])
+    return target
+
+
+def _installed(home: Path, version: str) -> Path:
+    _mode(home / "versions")
+    target = home / "versions" / version
+    verify(target)
+    return target
+
+
+def current(home: Path) -> Path:
+    """Resolve and verify once at task start. Keep the returned root for the whole task."""
+    home = Path(os.path.abspath(home))
+    with _locked(home):
+        history = _history(home)
+    if not history:
+        raise FileNotFoundError(f"No installed release in {home}")
+    return _installed(home, history[-1])
+
+
+def rollback(home: Path) -> Path:
+    """Return to the previous verified installation without removing any version."""
+    home = Path(os.path.abspath(home))
+    with _locked(home):
+        history = _history(home)
+        if len(history) < 2:
+            raise ValueError("No earlier release available")
+        target = _installed(home, history[-2])
+        _save(home, history[:-1])
+        return target

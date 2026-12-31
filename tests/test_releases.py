@@ -1,5 +1,9 @@
 import io
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -48,9 +52,7 @@ def archive(files):
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
-        temp = ROOT / ".harness/tmp"
-        temp.mkdir(parents=True, exist_ok=True)
-        work = tempfile.TemporaryDirectory(dir=temp)
+        work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.source = Path(work.name) / "source"
         self.source.mkdir()
@@ -116,3 +118,158 @@ class SourceTests(Sandbox):
         self.assertEqual(releases.verify_upstream(self.source), self.lock)
         sync.publish(self.source, files, lock)
         self.assertEqual(releases.verify_upstream(self.source), lock)
+
+
+class ReleaseTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.home = self.source.parent / "test home"
+        for name, data in {
+            "LICENSE": b"License\n",
+            "orca_pstack/__init__.py": b"",
+            "orca_pstack/__main__.py": b"raise AssertionError('must never run')\n",
+            "orca_pstack/releases.py": b"# example\n",
+            "orca_pstack/__pycache__/local.pyc": b"cache",
+            "config/defaults.json": b"{}",
+            "adapters/orca/guide.md": b"Original",
+            "ignored/local.txt": b"outside release",
+        }.items():
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.guide = self.source / "adapters/orca/guide.md"
+        self.config = self.source / "config/defaults.json"
+
+    def test_offline_install_retains_exact_files_and_excludes_caches(self):
+        with self.assertRaises(FileNotFoundError):
+            releases.current(self.home)
+        with patch("socket.create_connection", side_effect=AssertionError):
+            self.assertIsNone(releases.verify(self.source))
+            root = releases.install(self.source, self.home)
+            self.assertEqual(releases.current(self.home), root)
+            self.assertIsNone(releases.verify(root))
+        self.assertEqual(root.parent, self.home / "versions")
+        self.assertRegex(root.name, r"^[a-f0-9]{64}$")
+        for path in self.source.rglob("*"):
+            if not path.is_file():
+                continue
+            installed = root / path.relative_to(self.source)
+            if path.suffix in (".pyc", ".txt"):
+                self.assertFalse(installed.exists())
+            else:
+                self.assertEqual(installed.read_bytes(), path.read_bytes())
+        if os.name != "nt":
+            self.assertTrue(os.access(root / releases.UPSTREAM / EXECUTABLE, os.X_OK))
+
+    def test_update_pins_whole_release_and_rollback_skips_repeat_installs(self):
+        first = releases.install(self.source, self.home)
+        self.guide.write_bytes(b"New guide")
+        second = releases.install(self.source, self.home)
+        self.config.write_bytes(b'{"mode":"custom"}')
+        third = releases.install(self.source, self.home)
+        (self.source / "orca_pstack/__init__.py").write_bytes(b"x = 2\n")
+        fourth = releases.install(self.source, self.home)
+        self.assertEqual(len({first, second, third, fourth}), 4)
+        self.assertEqual((first / "adapters/orca/guide.md").read_bytes(), b"Original")
+        self.assertEqual((second / "config/defaults.json").read_bytes(), b"{}")
+        self.assertEqual(releases.install(self.source, self.home), fourth)
+        for expected in (third, second, first):
+            self.assertEqual(releases.rollback(self.home), expected)
+            self.assertEqual(releases.current(self.home), expected)
+        with self.assertRaisesRegex(ValueError, "No earlier"):
+            releases.rollback(self.home)
+        self.assertEqual(releases.current(self.home), first)
+        self.assertTrue(fourth.is_dir())
+
+    def test_incompatible_source_fails_before_publishing(self):
+        first = releases.install(self.source, self.home)
+        for name, bad in (
+            ("config/defaults.json", b"{"),
+            ("orca_pstack/__main__.py", b"bad ="),
+            ("upstream/pstack/asset", b"edited"),
+        ):
+            path = self.source / name
+            original = path.read_bytes()
+            path.write_bytes(bad)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                releases.install(self.source, self.home)
+            path.write_bytes(original)
+        self.guide.unlink()
+        with self.assertRaisesRegex(ValueError, "Empty release component"):
+            releases.install(self.source, self.home)
+        self.assertEqual(releases.current(self.home), first)
+        self.assertEqual(list(first.parent.iterdir()), [first])
+
+    def test_corrupt_installed_content_blocks_reuse_and_rollback(self):
+        first = releases.install(self.source, self.home)
+        (first / "adapters/orca/guide.md").write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            releases.current(self.home)
+        with self.assertRaises(ValueError):
+            releases.install(self.source, self.home)
+        self.guide.write_bytes(b"new")
+        second = releases.install(self.source, self.home)
+        with self.assertRaises(ValueError):
+            releases.rollback(self.home)
+        self.assertEqual(releases.current(self.home), second)
+
+    def test_failed_install_or_pointer_write_is_retryable(self):
+        first = releases.install(self.source, self.home)
+        self.guide.write_bytes(b"new")
+        with patch.object(releases, "_write", side_effect=OSError), self.assertRaises(OSError):
+            releases.install(self.source, self.home)
+        self.assertEqual(list(first.parent.iterdir()), [first])
+        with patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            releases.install(self.source, self.home)
+        self.assertEqual(releases.current(self.home), first)
+        second = releases.install(self.source, self.home)
+        with patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            releases.rollback(self.home)
+        self.assertEqual(releases.current(self.home), second)
+        self.assertEqual(releases.rollback(self.home), first)
+
+    def test_invalid_history_blocks_traversal_and_replacement(self):
+        releases.install(self.source, self.home)
+        state = self.home / "state.json"
+        for data in (b'{"history":["../source"]}', b"{", b'{"history":[false]}'):
+            state.write_bytes(data)
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                releases.current(self.home)
+            with self.assertRaises(ValueError):
+                releases.install(self.source, self.home)
+            self.assertEqual(state.read_bytes(), data)
+
+    def test_refuse_linked_release_files(self):
+        link = self.source / "config/linked-directory"
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(self.guide.parent), str(link))
+        else:
+            link.symlink_to(self.guide.parent, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Links"):
+            releases.install(self.source, self.home)
+        self.assertFalse(self.home.exists())
+
+    def test_competing_processes_keep_both_installations(self):
+        second = self.source.parent / "second"
+        shutil.copytree(self.source, second)
+        (second / "adapters/orca/guide.md").write_bytes(b"Another guide")
+        code = (
+            "from orca_pstack.releases import install\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "print(install(Path(sys.argv[1]), Path(sys.argv[2])).name)"
+        )
+        children = [
+            subprocess.Popen(
+                [sys.executable, "-B", "-c", code, str(source), str(self.home)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for source in (self.source, second)
+        ]
+        results = [child.communicate(timeout=30) for child in children]
+        self.assertEqual([child.returncode for child in children], [0, 0], results)
+        installed = {stdout.strip() for stdout, _ in results}
+        self.assertEqual(len(installed), 2)
+        self.assertEqual({releases.current(self.home).name, releases.rollback(self.home).name}, installed)
