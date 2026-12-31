@@ -158,6 +158,47 @@ class BotCLI(unittest.TestCase):
         self.assertEqual(receipt["route"], ROUTES[1])
         self.assertEqual(len(self.orca.starts), 1)
 
+    def test_previous_runtime_uses_checked_starts_after_upgrade(self):
+        source = self.base / "older source"
+        shutil.copytree(self.original, source)
+        module = source / "orca_pstack/runtime.py"
+        module.write_text('''from .dispatch import dispatch, recover
+from .policy import routes
+
+def run(args, project, release, state_dir):
+    if args.command == "recover":
+        return recover(state_dir=state_dir, job_id=args.job_id, dry_run=not args.execute)
+    worker = release / "upstream/pstack/skills/poteto-mode/worker.md"
+    return dispatch(project=project, release=release, state_dir=state_dir, worktree="current",
+                    spec=f"Read {worker} before anything else.\\nOlder brief",
+                    routes=routes(release, project, args.role), dry_run=not args.execute)
+''', encoding="utf-8")
+        # The original API has no preview parameter or launch-time opt-in check.
+        (source / "orca_pstack/dispatch.py").write_text('''def dispatch(**kwargs):
+    raise AssertionError("unchecked dispatch")
+
+def recover(**kwargs):
+    raise AssertionError("unchecked recovery")
+''', encoding="utf-8")
+        older = cli.releases.install(source, self.home)
+        cli.releases.rollback(self.home)
+        args = ("dispatch", "--release", older.name, "--role", "bug-fix", "--spec", "inspect")
+        preview = self.invoke(*args)
+        self.orca.outcomes = ["failed", "ready"]
+        self.invoke(*args, "--execute", "--preview-id", "stale", rc=1)
+        self.assertFalse(self.orca.starts)
+        job = self.invoke(*args, "--execute", "--preview-id", preview["preview_id"], rc=1)
+        self.assertTrue(self.orca.spec.endswith("Older brief"))
+        self.orca.change = lambda cmd, row: write(self.marker, {"enabled": False}) if cmd == "models" else None
+        recovery = ("recover", "--job-id", job["job_id"], "--execute")
+        self.assertEqual(self.invoke(*recovery, rc=1)["status"], "blocked")
+        self.assertEqual(len(self.orca.starts), 1)
+        self.orca.change = lambda *args: None
+        write(self.marker, {"enabled": True})
+        retry = self.invoke(*recovery)
+        self.assertEqual(retry["version"], older.name)
+        self.assertEqual(retry["route"], ROUTES[1])
+
     def test_exclude_author_and_fail_closed(self):
         args = ("resolve", "--role", "arena cross-judge pool")
         self.assertIn("--author-vendor", self.invoke(*args, rc=1)["reason"])

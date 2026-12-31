@@ -8,6 +8,7 @@ from .dispatch import dispatch, recover
 from .policy import project_root, routes, seat_counts
 
 
+CHECKED_DISPATCH = True
 _WORKFLOWS = {
     "feature, refactoring": "poteto-mode/playbooks/feature.md",
     "bug-fix": "poteto-mode/playbooks/bug-fix.md",
@@ -113,4 +114,5 @@ def run(args, project: Path, release: Path, state_dir: Path) -> dict:
     spec = _kickoff(args, project, release, context)
     return dispatch(project=project, release=release, routes=candidates, spec=spec,
                     worktree=args.worktree or f"path:{project}", state_dir=state_dir,
-                    replay_safe=args.replay_safe, dry_run=not args.execute, item=args.item)
+                    replay_safe=args.replay_safe, dry_run=not args.execute, item=args.item,
+                    preview_id=args.preview_id)

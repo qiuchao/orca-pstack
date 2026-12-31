@@ -165,6 +165,12 @@ def _write(directory: Path, files: dict[str, bytes], executables: list[str]) -> 
 
 
 _COMPONENTS = ("orca_pstack", "config", "adapters/orca")
+_RUNTIME_FILES = (
+    "orca_pstack/__init__.py", "orca_pstack/__main__.py", "orca_pstack/releases.py",
+    "orca_pstack/runtime.py", "orca_pstack/policy.py", "orca_pstack/dispatch.py",
+    "orca_pstack/_dispatch_cli.py", "config/models.json",
+    "adapters/orca/runtime.md", "adapters/orca/bot.md",
+)
 _VERSION = re.compile("[0-9a-f]{64}")
 
 
@@ -192,9 +198,9 @@ def _snapshot(source: Path) -> _Release:
             if component == "config" and name.endswith(".json"):
                 json.loads(data.decode("utf-8"))
             files[path] = data
-    for name in ("__init__.py", "__main__.py", "releases.py"):
-        if f"orca_pstack/{name}" not in files:
-            raise ValueError(f"Missing package entry: orca_pstack/{name}")
+    for path in _RUNTIME_FILES:
+        if path not in files:
+            raise ValueError(f"Missing release file: {path}")
     if os.path.lexists(source / "LICENSE"):
         files["LICENSE"] = _read(source / "LICENSE")
     version = _digest(files)

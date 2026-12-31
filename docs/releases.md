@@ -24,7 +24,11 @@ worker = root / "upstream/pstack/skills/poteto-mode/worker.md"
 
 Each `versions/<id>/` contains `upstream/pstack/`, `upstream.lock.json`, `orca_pstack/`, `config/`, `adapters/orca/` and the repository license when present. Every regular file in these components contributes its relative path and exact contents to the SHA-256 ID, except Python package caches. Use a clean checkout and keep personal configuration elsewhere. Even an adapter-only change creates a new release. Version directories remain available for pinned tasks after updates and rollbacks.
 
-The preflight checks the upstream lock, both plugin manifests, the MIT license, agent names, the Poteto skill and worker, and the Feature and Bug fix playbook headings. It also checks for package entry points, compiles the Python sources in memory, parses JSON under `config/` and requires nonempty components. These checks cover file integrity and structure. Review workflow behavior when upgrading. Trust the source of the lock and integration code as you would any downloaded executable.
+The preflight checks the upstream lock, both plugin manifests, the MIT license, agent names, the Poteto skill and worker, and the Feature and Bug fix playbook headings. It requires the Python entry points and runtime modules, `config/models.json`, and both Orca adapter guides before activation. It compiles the Python sources in memory and parses JSON under `config/`. These checks cover file integrity and structure. Review workflow behavior when upgrading. Trust the source of the lock and integration code as you would any downloaded executable.
+
+Use the updated CLI checkout for existing installations. For snapshots that
+predate preview binding, the CLI applies its checked dispatch and recovery
+functions to the original workflow, brief and saved route list.
 
 Installation stages and verifies a copy before publishing its directory. An OS file lock serializes the history change. A single atomic replacement updates `state.json` with the active ID last. After a process interruption, retry the install. A completed but unselected version can be reused. Partial `.install-*` and `.state-*` directories stay outside the history. Use a local filesystem with file locking and atomic renames. Keep Windows and WSL installations in their respective home directories.
 

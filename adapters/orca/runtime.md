@@ -30,9 +30,12 @@ for any external effect. Keep secrets out of briefs, repositories and evidence.
    vendors from the release and project. Cursor model slugs map to these role
    choices. Honor explicit model limits across all backups. Check the target
    workspace and route with `dispatch` in preview mode. Supply a brief with the
-   goal, allowed paths, permissions, tests and acceptance criteria. Save the
-   preview's `job_id` before adding `--execute` for an authorized start.
-   Each worker receives the absolute
+   goal, allowed paths, permissions, tests and acceptance criteria. Review the
+   selected `route` and ordered `routes`, then save `job_id` and `preview_id`.
+   For an authorized start, repeat the same request with `--execute --preview-id
+   PREVIEW_ID`. On `preview_mismatch`, preview again and review the changes.
+   Direct `--execute` authorizes the current live choices, so always pass the
+   reviewed ID for a preview-based decision. Each worker receives the absolute
    `worker.md` first, followed by the adapter, workflow and project rules.
 5. Save the release, job, Run, Task and Dispatch IDs. Observe with `recover`.
    Inspect partial effects before confirming a changed cause. A cancelled job

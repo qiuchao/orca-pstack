@@ -119,16 +119,27 @@ def _bounds(max_checks, interval, dry_run, minimum):
 
 
 def _start(path, job, index, spec=None):
+    cli.require_project(Path(job["project"]))
     previous = job["attempts"][-1]["dispatch_id"] if job["attempts"] else None
     attempt = {"index": index, "retry_of": previous, "route": job["routes"][index]}
-    job["attempts"].append(attempt)
-    job["status"] = "transport_unknown"
-    _save(path, job)
+    reservation = dict(job, attempts=[*job["attempts"], attempt], status="transport_unknown")
+    _save(path, reservation)
     try:
-        status = cli.start(job, spec)
+        status = cli.start(reservation, spec)
+    except cli.ProjectDisabled:
+        # Only a local refusal proves that no request left this process.
+        if previous:
+            job["revision"] = reservation["revision"]
+            _save(path, job)
+        else:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("DELETE FROM jobs WHERE id = ? AND rev = ?",
+                           (job["job_id"], reservation["revision"]))
+        raise
     except Refused as exc:
         attempt["reason"] = str(exc)
         status = "transport_unknown"
+    job.update(reservation)
     attempt["receipt"] = status
     job["status"] = status
     _save(path, job)
@@ -202,6 +213,7 @@ def _classify(job):
 
 
 def _validate_target(job):
+    cli.require_project(Path(job["project"]))
     target = job["workspace"]
     if cli.workspace(Path(job["project"]), target["selector"]) != target:
         raise Refused("workspace_changed")
@@ -262,7 +274,8 @@ def _monitor(path, job, dry_run, max_checks, interval, cause_changed_for):
 
 def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
              worktree: str, state_dir: Path, replay_safe: bool = False, dry_run: bool = True,
-             max_checks: int = 0, interval: float = 2, item: int | None = None) -> dict:
+             max_checks: int = 0, interval: float = 2, item: int | None = None,
+             preview_id: str | None = None) -> dict:
     """Preflight or submit once. Use recover() for further observations or retries."""
     job = {}
     try:
@@ -270,8 +283,10 @@ def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
         if (type(replay_safe) is not bool or not isinstance(spec, str) or "\x00" in spec
                 or (item is not None and (type(item) is not int or item <= 0))):
             raise Refused("invalid_options")
-        project, release = project.resolve(strict=True), release.resolve(strict=True)
-        if not project.is_dir() or not release.is_dir():
+        project = project.resolve(strict=True)
+        cli.require_project(project)
+        release = release.resolve(strict=True)
+        if not release.is_dir():
             raise Refused("invalid_directory")
         path = state_dir.resolve() / "dispatch.sqlite3"
         key = _digest(json.dumps([str(project), spec]))
@@ -283,8 +298,14 @@ def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
             return _result(existing, "duplicate", previous_status=existing["status"])
         job["workspace"] = cli.workspace(project, worktree)
         index = cli.available(job, range(len(routes)))
+        cli.require_project(project)
+        # Bind the full proposal without making a new job identity on config changes.
+        proposal = _digest(json.dumps([job, index, str(path), max_checks, interval], sort_keys=True))
+        if preview_id is not None and preview_id != proposal:
+            raise Refused("preview_mismatch")
         if dry_run:
-            return _result(job, "dry_run", route=job["routes"][index], workspace=job["workspace"])
+            return _result(job, "dry_run", route=job["routes"][index], workspace=job["workspace"],
+                           routes=job["routes"], preview_id=proposal)
         status = _start(path, job, index, spec)
         if not max_checks or status not in ("ready", "start_failed"):
             return _result(job, status)

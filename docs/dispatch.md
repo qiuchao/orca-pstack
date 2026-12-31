@@ -15,10 +15,11 @@ plan = dispatch(**request)  # read-only preflight
 
 # Call only when authorized to start this Task.
 if plan["status"] == "dry_run":
-    receipt = dispatch(**request, dry_run=False)
+    receipt = dispatch(**request, dry_run=False, preview_id=plan["preview_id"])
     job_id = receipt["job_id"]
 ```
 
+- Pass the exact [enabled project root](configuration.md). Both dispatch and recovery check the current opt-in before contacting Orca and again at launch. Closing the project blocks new starts, including retries. Re-enable the same root to resume a recorded attempt with its saved routes.
 - Pass an ordered list of authorized routes. Each has `agent`, `model`, `effort` and `vendor`. Use `None` for unspecified effort. Keep each agent/model pair unique. Vendor policy belongs to the caller. The adapter checks the selected workspace's installed agents and their models and effort values, skipping unavailable choices in order. A failed catalog read blocks selection. The CLI receives the selected route as a unit.
 - Begin the spec with `Read <absolute path>/worker.md before anything else.` The resolved worker file must belong to `release`. Input travels via UTF-8 stdin and `--spec-file -`. A Bot can pass `item=<positive integer>` to link starts to its Item. [Upstream worker instructions](https://github.com/cursor/plugins/blob/main/pstack/skills/poteto-mode/worker.md)
 - Set `replay_safe=True` only for tasks whose partial execution is safe to repeat. Keep it false for writes with external effects, such as sending messages, publishing changes, deployments or billing. This declaration stays fixed for the entire Task.
@@ -32,6 +33,17 @@ result = recover(state_dir=state_dir, job_id=job_id, dry_run=False,
 ```
 
 Both calls accept `interval` in seconds (default 2, range 0–60) and at most 20 checks per call. Recovery requires at least one check. A check reads `worker-show`, `task-list` and the latest `dispatch-show` with `--full`. A retry rechecks evidence immediately before reserving the next attempt. Each read has a 30-second timeout and each start a 90-second timeout. The caller receives control at the bound. Orca handles mail and subsequent wakes.
+
+## Authorizing a preview
+
+Review `route` and the full ordered `routes`. Pass the returned `preview_id` to
+`dispatch` or use `--execute --preview-id PREVIEW_ID` on the CLI. The preview
+fingerprints the job, release, worker, resolved workspace, state location,
+routes and live selection, Item, replay setting and monitoring options. A
+`preview_mismatch` blocks the start. Preview again and review the new plan.
+Calling `dispatch(dry_run=False, ...)` or `--execute` without this ID authorizes
+the choices available at execution time. Use `job_id` for duplicate detection
+and recovery. A recovery call uses the stored job's authorized route list.
 
 ## Decisions
 

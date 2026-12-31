@@ -72,10 +72,18 @@ Write the goal, scope, permissions and acceptance checks in the UTF-8 brief.
 `resolve` lists configured candidates offline. `dispatch` previews the local
 workspace and available model, returning `dry_run`. For an existing workspace
 with a different Orca address, supply `--worktree` with its exact selector.
-Save the preview's `job_id` before starting work. For an authorized start,
-repeat the preview command with `--execute`. The live preflight checks model
-availability again. Keep the returned IDs with the task. Use `--replay-safe`
-only when repeating partially completed work is safe.
+Review the selected `route` and the full ordered `routes` including backups.
+Save `job_id` for recovery and set `PREVIEW_ID` to the returned `preview_id`.
+To authorize that plan, repeat the same command with both execution flags.
+
+```sh
+python -B -m orca_pstack --home "$PStackDir" dispatch --project "$TARGET" --release "$VERSION" --role bug-fix --spec-file brief.txt --execute --preview-id "$PREVIEW_ID"
+```
+
+The live preflight checks availability again. If the requested work, effective
+routes, selected model or target changed, review a fresh preview. A direct
+`--execute` without a preview ID authorizes the live selection and its backups.
+Use `--replay-safe` only when repeating partially completed work is safe.
 
 ## Recover and upgrade
 

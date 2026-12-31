@@ -1,9 +1,11 @@
 """Select one verified release per task and run its project commands."""
 
 import argparse
+from functools import partial
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import sys
 
 from . import releases
@@ -34,6 +36,7 @@ def _parser():
         if name in ("dispatch", "recover"):
             cmd.add_argument("--execute", action="store_true", help="allow a start or retry")
         if name == "dispatch":
+            cmd.add_argument("--preview-id", help="require the reviewed dispatch preview")
             spec = cmd.add_mutually_exclusive_group(required=True)
             spec.add_argument("--spec")
             spec.add_argument("--spec-file", type=Path, help="UTF-8 brief, or - for stdin")
@@ -47,14 +50,22 @@ def _parser():
     return parser
 
 
-def _runtime(release: Path):
+def _runtime(release: Path, args):
     # A distinct package keeps relative imports (policy, dispatch, etc.) in the snapshot.
     name = "_orca_pstack_" + release.name
     spec = importlib.util.spec_from_file_location(name, release / "orca_pstack" / "__init__.py")
     package = importlib.util.module_from_spec(spec)
     sys.modules[name] = package
     spec.loader.exec_module(package)
-    return importlib.import_module(name + ".runtime")
+    # Use a per-invocation namespace so concurrent previews never share a binding.
+    runtime = runpy.run_module(name + ".runtime")
+    if args.command in ("dispatch", "recover") and not runtime.get("CHECKED_DISPATCH"):
+        # Older snapshots own their workflow and spec but lack the launch checks.
+        from .dispatch import dispatch, recover
+
+        runtime["dispatch"] = partial(dispatch, preview_id=getattr(args, "preview_id", None))
+        runtime["recover"] = recover
+    return runtime["run"]
 
 
 def run(args) -> dict:
@@ -82,7 +93,8 @@ def run(args) -> dict:
         root = releases.installed(home, args.release)
     else:
         root = releases.current(home)
-    result = _runtime(root).run(args, project, root, state_dir)
+    run_workflow = _runtime(root, args)
+    result = run_workflow(args, project, root, state_dir)
     return {
         "ok": True, "enabled": True, "project": str(project),
         "release": str(root), "version": root.name, **result,

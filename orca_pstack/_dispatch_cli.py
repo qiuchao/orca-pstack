@@ -7,9 +7,24 @@ import re
 import subprocess
 import sys
 
+from .policy import project_root
+
 
 class Refused(Exception):
     """A check did not provide enough evidence to proceed."""
+
+
+class ProjectDisabled(Refused):
+    """The local opt-in check failed before sending a request."""
+
+
+def require_project(project: Path):
+    try:
+        root = project_root(project)
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise ProjectDisabled("invalid_project_marker") from exc
+    if root is None or root != project:
+        raise ProjectDisabled("project_not_enabled")
 
 
 def _executable():
@@ -26,6 +41,7 @@ def _call(project, *args, spec=None):
     argv = [_executable(), *args, "--environment", "local", "--json"]
     if os.name == "nt" and argv[0].lower().endswith((".bat", ".cmd")):
         raise Refused("native_cli_required")
+    require_project(Path(project))
     try:
         process = subprocess.run(
             argv, cwd=project, input=spec.encode("utf-8") if spec is not None else None,
