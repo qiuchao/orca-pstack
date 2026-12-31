@@ -1,0 +1,302 @@
+"""Durable, bounded dispatch of pinned pstack routes through Orca."""
+
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from . import _dispatch_cli as cli
+from ._dispatch_cli import Refused
+
+
+_FINAL = {"cancelled", "completed", "task_failed", "circuit_broken", "external_effects"}
+_SUCCESS = {"dry_run", "ready", "running", "completed"}
+_LIMIT = 3
+
+
+def _result(job, status, **extra):
+    last = job["attempts"][-1] if job.get("attempts") else {}
+    return {
+        "ok": status in _SUCCESS, "status": status, "job_id": job.get("job_id"),
+        "run_id": job.get("run_id"), "task_id": job.get("task_id"),
+        "dispatch_id": last.get("dispatch_id"), "attempts": job.get("attempts", []),
+        "route": last.get("route"),
+        **extra,
+    }
+
+
+def _load(path, key):
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT data FROM jobs WHERE id = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    job = json.loads(row[0])
+    if not isinstance(job, dict) or job.get("job_id") != key or not job.get("attempts"):
+        raise Refused("invalid_record")
+    try:
+        attempts = job["attempts"]
+        if len(attempts) > _LIMIT or not isinstance(job["replay_safe"], bool):
+            raise Refused("invalid_record")
+        previous = None
+        for attempt in attempts:
+            if (attempt["route"] != job["routes"][attempt["index"]]
+                    or attempt["retry_of"] != previous):
+                raise Refused("invalid_record")
+            previous = attempt.get("dispatch_id")
+    except (IndexError, KeyError, TypeError):
+        raise Refused("invalid_record") from None
+    return job
+
+
+def _save(path, job):
+    # A short compare-and-swap transaction precedes every mutation. Never hold
+    # SQLite's write lock while a CLI is running or an operator is deciding.
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    revision = job.get("revision", 0)
+    job["revision"] = revision + 1
+    data = json.dumps(job, ensure_ascii=False)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, rev INTEGER, data TEXT)")
+        if revision:
+            cursor = db.execute("UPDATE jobs SET rev = ?, data = ? WHERE id = ? AND rev = ?",
+                                (revision + 1, data, job["job_id"], revision))
+        else:
+            cursor = db.execute("INSERT OR IGNORE INTO jobs VALUES (?, 1, ?)", (job["job_id"], data))
+        if cursor.rowcount != 1:
+            raise Refused("concurrent_update")
+
+
+def _worker_digest(release, spec):
+    match = re.match(r"Read ([^\r\n]+) before anything else\.(?:\r?\n|$)", spec)
+    if not match or not Path(match[1]).is_absolute():
+        raise Refused("worker_instruction_required")
+    worker = Path(match[1]).resolve()
+    if worker.name != "worker.md" or not worker.is_relative_to(release) or not worker.is_file():
+        raise Refused("worker_outside_release")
+    return sha256(worker.read_bytes()).hexdigest()
+
+
+def _routes(routes):
+    if not isinstance(routes, list) or not routes:
+        raise Refused("missing_routes")
+    result = []
+    for row in routes:
+        if not isinstance(row, dict):
+            raise Refused("invalid_route")
+        route = {key: row.get(key) for key in ("agent", "model", "effort", "vendor")}
+        for key, value in route.items():
+            if key == "effort" and value is None:
+                continue
+            if not isinstance(value, str) or not re.fullmatch(r"(?!-)[^\s\x00]+", value):
+                raise Refused("invalid_route_" + key)
+        if any(row["agent"] == route["agent"] and row["model"] == route["model"] for row in result):
+            raise Refused("duplicate_route")
+        result.append(route)
+    return result
+
+
+def _bounds(max_checks, interval, dry_run, minimum):
+    if (type(max_checks) is not int or not minimum <= max_checks <= 20
+            or type(interval) not in (int, float) or not 0 <= interval <= 60
+            or type(dry_run) is not bool):
+        raise Refused("invalid_options")
+
+
+def _start(path, job, index, spec=None):
+    previous = job["attempts"][-1]["dispatch_id"] if job["attempts"] else None
+    attempt = {"index": index, "retry_of": previous, "route": job["routes"][index]}
+    job["attempts"].append(attempt)
+    job["status"] = "transport_unknown"
+    _save(path, job)
+    try:
+        status = cli.start(job, spec)
+    except Refused as exc:
+        attempt["reason"] = str(exc)
+        status = "transport_unknown"
+    attempt["receipt"] = status
+    job["status"] = status
+    _save(path, job)
+    return status
+
+
+def _digest(spec):
+    return sha256(spec.encode("utf-8")).hexdigest()
+
+
+def _classify(job):
+    task, show, dispatch = cli.inspect(job)
+    worker, record = show["worker"], show["dispatch"]
+    attempt = job["attempts"][-1]
+    if not isinstance(task.get("spec"), str) or _digest(task["spec"]) != job["spec_hash"]:
+        raise Refused("task_spec_mismatch")
+    if _worker_digest(Path(job["release"]), task["spec"]) != job["worker_hash"]:
+        raise Refused("worker_changed")
+    observation = show.get("observation") or {}
+    projection = show.get("projection") or {}
+    if not isinstance(observation, dict) or not isinstance(projection, dict):
+        raise Refused("malformed_observation")
+    evidence = (worker, show, record, observation, projection, record.get("lastFailure"))
+    if (task.get("result") in ("cancelled", "canceled") or task.get("status") == "cancelled"
+            or any(isinstance(obj, dict) and obj.get("closedBy") == "user" for obj in evidence)
+            or dispatch.get("termination_reason") in ("cancelled", "user_closed")):
+        return "cancelled"
+    count = dispatch.get("failure_count")
+    if type(count) is not int or count < 0:
+        raise Refused("invalid_failure_count")
+    attempt["failure_count"] = count
+    if count >= _LIMIT or dispatch.get("status") == "circuit_broken":
+        return "circuit_broken"
+    if task.get("status") == "failed":
+        return "task_failed"
+    if task.get("status") == "completed" and dispatch.get("status") == "completed":
+        return "completed"
+    liveness = projection.get("liveness")
+    verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
+    if observation.get("agentWait") or show.get("handedOnTo") or record.get("followedBy"):
+        return "needs_attention"
+    if (task.get("status") == dispatch.get("status") == "dispatched"
+            and worker.get("state") == "ready" and verdict == "live"
+            and observation.get("status") == "live"):
+        return "running"
+    if (dispatch.get("status") != "failed" or task.get("status") != "ready"
+            or task.get("result") is not None or worker.get("state") not in ("failed", "ready")
+            or dispatch.get("termination_reason") not in (None, "exited", "lost")):
+        return "unsettled"
+    if verdict != "exited" or observation.get("status") != "exited":
+        return "exit_unconfirmed"
+    action = projection.get("nextAction")
+    if action is not None and (not isinstance(action, dict) or action.get("kind") not in ("none", "retry")):
+        return "needs_attention"
+    if len(job["attempts"]) >= _LIMIT:
+        return "circuit_broken"
+    if count != len(job["attempts"]):
+        raise Refused("inconsistent_failure_count")
+    if "effects" not in worker:
+        return "effects_unknown"
+    effects = (attempt["effects"], cli.effects(worker, job["workspace"]["id"]))
+    for unsafe in ("external_effects", "effects_unknown"):
+        if unsafe in effects:
+            return unsafe
+    if attempt["receipt"] == "ready" or worker.get("stage") == "input_accepted" or "accepted" in effects:
+        return "interrupted" if job["replay_safe"] else "replay_unsafe"
+    if (worker["state"] == "failed" and attempt.get("failed_stage") == "agent_readiness"
+            and worker.get("stage") == "agent_readiness"):
+        return "start_failed"
+    return "needs_attention"
+
+
+def _validate_target(job):
+    target = job["workspace"]
+    if cli.workspace(Path(job["project"]), target["selector"]) != target:
+        raise Refused("workspace_changed")
+
+
+def _monitor(path, job, dry_run, max_checks, interval, cause_changed_for):
+    status = job["status"]
+    if status in _FINAL:
+        return _result(job, status)
+    last = job["attempts"][-1]
+    if status == "transport_unknown":
+        if last.get("inspect_only"):
+            observed = _classify(job)
+            return _result(job, observed if observed in _FINAL else status, observed=observed)
+        if last.get("request_id"):
+            return _result(job, status, request_state=cli.request_state(job, last["request_id"]))
+        return _result(job, status)
+    for check in range(max_checks):
+        if check:
+            time.sleep(interval)
+        status = _classify(job)
+        last["observation"] = status
+        if status == "running":
+            continue
+        if status not in ("start_failed", "interrupted"):
+            break
+        index = last["index"]
+        if cause_changed_for is not None and cause_changed_for != last["dispatch_id"]:
+            raise Refused("stale_cause_confirmation")
+        # Retrying the same primary requires new evidence scoped to this attempt.
+        # Changing provider/model is itself a change for an agent readiness error.
+        if status == "interrupted" and not cause_changed_for:
+            return _result(job, status, reason="cause_change_required")
+        repeat = index == 0 and cause_changed_for and len(job["attempts"]) == 1
+        first = 0 if repeat else index + 1
+        if first >= len(job["routes"]):
+            return _result(job, status, reason="routes_exhausted")
+        _validate_target(job)
+        index = cli.available(job, range(first, len(job["routes"])))
+        if dry_run:
+            return _result(job, status, next_route=job["routes"][index])
+        latest = _classify(job)
+        if latest != status:
+            if latest in _FINAL:
+                status = latest
+                break
+            raise Refused("attempt_changed")
+        status = _start(path, job, index)
+        cause_changed_for = None
+        if status not in ("ready", "start_failed"):
+            break
+        last = job["attempts"][-1]
+    if status in _FINAL and not dry_run:
+        job["status"] = status
+        _save(path, job)
+    return _result(job, status)
+
+
+def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
+             worktree: str, state_dir: Path, replay_safe: bool = False, dry_run: bool = True,
+             max_checks: int = 0, interval: float = 2, item: int | None = None) -> dict:
+    """Preflight or submit once. Use recover() for further observations or retries."""
+    job = {}
+    try:
+        _bounds(max_checks, interval, dry_run, 0)
+        if (type(replay_safe) is not bool or not isinstance(spec, str) or "\x00" in spec
+                or (item is not None and (type(item) is not int or item <= 0))):
+            raise Refused("invalid_options")
+        project, release = project.resolve(strict=True), release.resolve(strict=True)
+        if not project.is_dir() or not release.is_dir():
+            raise Refused("invalid_directory")
+        path = state_dir.resolve() / "dispatch.sqlite3"
+        key = _digest(json.dumps([str(project), spec]))
+        job = {"job_id": key, "project": str(project), "release": str(release),
+               "worker_hash": _worker_digest(release, spec), "spec_hash": _digest(spec),
+               "routes": _routes(routes), "replay_safe": replay_safe, "item": item, "attempts": []}
+        existing = _load(path, key)
+        if existing:
+            return _result(existing, "duplicate", previous_status=existing["status"])
+        job["workspace"] = cli.workspace(project, worktree)
+        index = cli.available(job, range(len(routes)))
+        if dry_run:
+            return _result(job, "dry_run", route=job["routes"][index], workspace=job["workspace"])
+        status = _start(path, job, index, spec)
+        if not max_checks or status not in ("ready", "start_failed"):
+            return _result(job, status)
+        return _monitor(path, job, False, max_checks, interval, None)
+    except Refused as exc:
+        return _result(job, "blocked", reason=str(exc))
+    except (OSError, ValueError, sqlite3.Error):
+        return _result(job, "blocked", reason="state_or_path_error")
+
+
+def recover(*, state_dir: Path, job_id: str, dry_run: bool = True, max_checks: int = 1,
+            interval: float = 2, cause_changed_for: str | None = None) -> dict:
+    """Observe a stored job, optionally applying safe retries on the same Task."""
+    job = {}
+    try:
+        _bounds(max_checks, interval, dry_run, 1)
+        path = state_dir.resolve() / "dispatch.sqlite3"
+        job = _load(path, job_id)
+        if job is None:
+            return _result({}, "blocked", reason="job_not_found")
+        _validate_target(job)
+        return _monitor(path, job, dry_run, max_checks, interval, cause_changed_for)
+    except Refused as exc:
+        return _result(job, "blocked", reason=str(exc))
+    except (OSError, ValueError, sqlite3.Error):
+        return _result(job, "blocked", reason="state_or_path_error")
