@@ -280,7 +280,12 @@ def install(source: Path, home: Path) -> Path:
     return target
 
 
-def _installed(home: Path, version: str) -> Path:
+def installed(home: Path, version: str) -> Path:
+    """Verify a pinned release, even after the active version has changed."""
+    if not _VERSION.fullmatch(version):
+        raise ValueError("Expected a full installation ID")
+    home = Path(os.path.abspath(home))
+    _mode(home)
     _mode(home / "versions")
     target = home / "versions" / version
     verify(target)
@@ -294,7 +299,7 @@ def current(home: Path) -> Path:
         history = _history(home)
     if not history:
         raise FileNotFoundError(f"No installed release in {home}")
-    return _installed(home, history[-1])
+    return installed(home, history[-1])
 
 
 def rollback(home: Path) -> Path:
@@ -304,6 +309,6 @@ def rollback(home: Path) -> Path:
         history = _history(home)
         if len(history) < 2:
             raise ValueError("No earlier release available")
-        target = _installed(home, history[-2])
+        target = installed(home, history[-2])
         _save(home, history[:-1])
         return target

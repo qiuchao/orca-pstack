@@ -53,6 +53,17 @@ def _load(path, key):
     return job
 
 
+def job_release(state_dir: Path, job_id: str, project: Path) -> Path:
+    """Look up a recovery snapshot before loading its dispatch implementation."""
+    try:
+        job = _load(state_dir.resolve() / "dispatch.sqlite3", job_id)
+    except (sqlite3.Error, Refused) as exc:
+        raise ValueError("Invalid dispatch state") from exc
+    if not job or job.get("project") != str(project) or not isinstance(job.get("release"), str):
+        raise ValueError("Job not found in this project")
+    return Path(job["release"])
+
+
 def _save(path, job):
     # A short compare-and-swap transaction precedes every mutation. Never hold
     # SQLite's write lock while a CLI is running or an operator is deciding.

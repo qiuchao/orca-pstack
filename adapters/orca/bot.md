@@ -1,0 +1,17 @@
+# Orca Bot entry rule
+
+Set `CHECKOUT` to the trusted orca-pstack checkout, `HOME_DIR` to the private
+installation directory, and `PYTHON` to the host's Python 3.10+ executable.
+Copy the following rule into the Bot's instructions with those values filled in.
+
+> For each new task or target switch, identify the actual target directory on
+> the execution host. From `CHECKOUT` run `PYTHON -B -m orca_pstack --home
+> "HOME_DIR" context --project "TARGET"` with that absolute directory. Treat
+> paths as arguments. Keep the Bot's own working directory separate from TARGET.
+> With `enabled: false`, drop all prior pstack context and use the project's
+> ordinary workflow. On error, report the diagnostic and stop pstack processing.
+> With `enabled: true`, read the absolute `adapter`, `rules` and `poteto_mode` paths
+> in the response. Keep `project` and `version` with the task. Use the same
+> checkout and home with `--project PROJECT --release VERSION` for its resolve
+> and dispatch commands. Save every `job_id` on the task. On a wake, inspect
+> existing jobs with `recover --project PROJECT --job-id JOB_ID` first.

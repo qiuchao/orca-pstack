@@ -157,13 +157,29 @@ def _policy(defaults, project) -> dict:
     return roles
 
 
+def _load_policy(release: Path, project: Path) -> dict:
+    root = project_root(project)
+    if root is None or root != project.resolve():
+        raise ValueError("expected an enabled project root")
+    return _policy(
+        _read(release / "config" / "models.json"),
+        _read(root / ".pstack" / "models.json", project_file=True),
+    )
+
+
+def seat_counts(release: Path, project: Path) -> dict[str, int]:
+    """Validate a complete policy and report the number of configured seats per role."""
+    roles = _load_policy(release, project)
+    missing = [role for role in ROLES if role not in roles]
+    if missing:
+        raise ValueError(f"Missing roles: {missing}")
+    return {role: len(roles[role]) for role in ROLES}
+
+
 def routes(
     release: Path, project: Path, role: str, seat: int = 0, excluded: tuple = ()
 ) -> list[dict]:
     """Return candidates in preference order for a zero-based seat of an enabled root."""
-    root = project_root(project)
-    if root is None or root != project.resolve():
-        raise ValueError("expected an enabled project root")
     if role not in ROLES:
         raise ValueError(f"unknown role {role!r}")
     if type(seat) is not int or seat < 0:
@@ -171,10 +187,7 @@ def routes(
     if not isinstance(excluded, (tuple, list)):
         raise ValueError("excluded must be a sequence of identifiers")
     blocked = {_token(name, "excluded identifier").casefold() for name in excluded}
-    roles = _policy(
-        _read(release / "config" / "models.json"),
-        _read(root / ".pstack" / "models.json", project_file=True),
-    )
+    roles = _load_policy(release, project)
     entries = roles.get(role, {}).get(str(seat))
     if not entries:
         raise ValueError(f"{role}[{seat}]: seat is not configured")
