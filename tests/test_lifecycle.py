@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -169,7 +170,9 @@ class LifecycleTests(unittest.TestCase):
         self.project.mkdir()
         git(self.project, "init")
         (self.project / ".gitignore").write_text("cache/\n")
-        git(self.project, "add", "--", ".gitignore")
+        (self.project / "src").mkdir()
+        (self.project / "src/a").write_text("outer\n")
+        git(self.project, "add", "--", ".gitignore", "src/a")
         git(self.project, "commit", "-m", "base")
         self.marker = self.project / ".pstack/project.json"
         self.marker.parent.mkdir()
@@ -416,3 +419,105 @@ class LifecycleTests(unittest.TestCase):
         self.host.registered = False
         self.assertEqual(self.finish()["status"], "removed")
         self.assertEqual(self.host.removed, 1)
+
+    def assert_retained(self, result):
+        self.assertEqual(self.host.removed, 0, result)
+        self.assertEqual(result["status"], "retained", result)
+        self.assertTrue(self.host.root.is_dir())
+
+    def nested_history(self, *init_args):
+        self.begin()
+        src = self.root / "src"
+        git(src, "init", *init_args)
+        for text in ("private", "outer"):
+            (src / "a").write_text(text + "\n")
+            git(src, "add", "--", "a")
+            git(src, "commit", "-m", text)
+        self.assertEqual(git(self.root, "status", "--porcelain", "--ignored=matching", "-uall"), "")
+        self.assert_retained(self.finish())
+        self.assertEqual(git(src, "show", "HEAD^:a"), "private")
+
+    def test_risk_nested_git_directory(self):
+        self.nested_history()
+
+    def test_risk_nested_gitfile(self):
+        self.nested_history("--separate-git-dir", self.base / "nested-git")
+
+    def test_risk_private_ref(self):
+        self.begin()
+        git(self.root, "switch", "--detach")
+        git(self.root, "commit", "--allow-empty", "-m", "private")
+        oid = git(self.root, "rev-parse", "HEAD")
+        git(self.root, "update-ref", "refs/worktree/wip", "HEAD")
+        git(self.root, "switch", self.root.name)
+        self.assert_retained(self.finish())
+        self.assertEqual(git(self.root, "rev-parse", "refs/worktree/wip"), oid)
+        self.assertEqual(git(self.root, "show", "-s", "--format=%s", oid), "private")
+
+    def test_risk_private_reflog(self):
+        self.begin()
+        oid = git(self.root, "commit-tree", "HEAD^{tree}", "-m", "log only")
+        git(self.root, "update-ref", "--create-reflog", "refs/worktree/wip", oid)
+        git(self.root, "update-ref", "refs/worktree/wip", "HEAD")
+        self.assertNotIn(oid, git(self.root, "reflog", "show", "--format=%H", "HEAD"))
+        self.assert_retained(self.finish())
+        self.assertEqual(git(self.root, "rev-parse", "refs/worktree/wip@{1}"), oid)
+        self.assertEqual(git(self.root, "show", "-s", "--format=%s", oid), "log only")
+
+    def test_risk_stale_finish_after_new_job(self):
+        self.begin()
+        preview = self.invoke("finish")
+        self.assertEqual(preview["jobs"], [])
+        job = self.invoke("dispatch", "--role", "bug-fix", "--spec", "verify", "--execute")
+        self.assertEqual(self.invoke("recover", "--job-id", job["job_id"])["status"], "completed")
+        self.assert_retained(self.finish(accepted_head=preview["head"]))
+
+    def test_risk_active_descendant(self):
+        self.begin()
+        child = dict(path=str(self.root / "src"), workspaceKind="folder", isActive=True,
+                     worktreeId="child", agents=[dict(state="working")])
+
+        def nested(cmd, result):
+            if cmd == "worktree ps":
+                result["worktrees"].append(child)
+
+        self.host.change = nested
+        self.assert_retained(self.finish())
+        self.assertTrue((self.root / "src/a").is_file())
+        self.assertEqual(child["agents"], [dict(state="working")])
+
+    def test_risk_replacement_after_create_interruption(self):
+        save = lifecycle.save
+
+        def interrupt(path, record):
+            save(path, record)
+            if record["phase"] == "created":
+                raise KeyboardInterrupt
+
+        with patch.object(lifecycle, "save", interrupt), self.assertRaises(KeyboardInterrupt):
+            lifecycle.begin(*self.params, dry_run=False)
+        root = self.host.root
+        original = root.rename(self.base / "original-checkout")
+        shutil.copytree(original, root)
+        self.assertNotEqual(root.stat().st_ino, original.stat().st_ino)
+        result = lifecycle.begin(*self.params, dry_run=False)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assert_retained(self.finish())
+        self.assertEqual(self.host.created, 1)
+        self.assertEqual(git(root, "rev-parse", "HEAD"), self.head)
+
+    def test_risk_ignored_file_after_final_status(self):
+        self.begin()
+        run_git = lifecycle._git
+        late = self.root / "cache/data"
+
+        def writer(root, *args, **kwargs):
+            result = run_git(root, *args, **kwargs)
+            if args[0] == "status" and json.loads(self.record.read_bytes())["phase"] == "removing":
+                late.parent.mkdir(exist_ok=True)
+                late.write_text("keep")
+            return result
+
+        with patch.object(lifecycle, "_git", writer):
+            self.assert_retained(self.finish())
+        self.assertEqual(late.read_text(), "keep")
