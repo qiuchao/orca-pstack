@@ -9,6 +9,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from threading import Barrier
+import time
 import unittest
 from unittest.mock import patch
 
@@ -271,6 +273,29 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.finish()["status"], "removed")
         self.assertEqual((self.host.created, self.host.removed), (1, 1))
         self.assertTrue(self.project.exists())
+
+    def test_concurrent_finish_waits_for_slow_removal(self):
+        self.begin()
+        removing = Barrier(2, timeout=60)
+
+        def slow_reply(command, result):
+            if command == "worktree rm":
+                removing.wait()
+                # Exceed the Windows CRT's built-in ten lock attempts.
+                time.sleep(11)
+
+        self.host.change = slow_reply
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.finish)
+            removing.wait()
+            start = time.monotonic()
+            second = self.finish()
+            waited = time.monotonic() - start
+        self.assertEqual(self.host.removed, 1)
+        self.assertEqual(first.result()["status"], "removed")
+        self.assertEqual(second["status"], "removed", f"waited {waited:.3f}s, {second}")
+        self.assertGreater(waited, 10)
+        self.assertEqual(second["checks"], first.result()["checks"])
 
     def test_dirty_untracked_ignored_and_locked(self):
         self.begin()
