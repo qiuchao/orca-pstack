@@ -1,11 +1,13 @@
 """Verify the pinned pstack source and manage offline Orca releases."""
 
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -13,6 +15,7 @@ from typing import NamedTuple
 
 UPSTREAM = "upstream/pstack"
 LOCK = "upstream.lock.json"
+_LOCK_TIMEOUT = 180
 _REQUIRED = {
     "agents/poteto-agent.md": "name: poteto-agent",
     "agents/comment-sicko.md": "name: comment-sicko",
@@ -218,6 +221,38 @@ def verify(source: Path) -> None:
     _snapshot(Path(os.path.abspath(source)))
 
 
+class LockTimeout(TimeoutError):
+    """Another writer held the file lock through the acquisition deadline."""
+
+
+def _acquire(stream):
+    # LK_LOCK gives up after ten attempts. A native removal alone can take 90s.
+    deadline = time.monotonic() + _LOCK_TIMEOUT
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            # The CRT maps a byte-range lock conflict to EACCES. If a native
+            # error is available, only ERROR_LOCK_VIOLATION indicates contention.
+            winerror = getattr(exc, "winerror", None)
+            busy = winerror == 33 if winerror is not None else exc.errno in (errno.EACCES, errno.EAGAIN)
+            if not busy:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
+            if time.monotonic() >= deadline:
+                raise LockTimeout(f"Timed out waiting for {stream.name}") from exc
+
+
 @contextmanager
 def _locked(home: Path, name=".release.lock"):
     # Keep the same inode across writers. The OS releases the lock on process exit.
@@ -226,15 +261,8 @@ def _locked(home: Path, name=".release.lock"):
     if os.path.lexists(path):
         _mode(path)
     with path.open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.seek(0)
+        _acquire(stream)
         yield
 
 

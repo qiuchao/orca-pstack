@@ -297,6 +297,19 @@ class LifecycleTests(unittest.TestCase):
         self.assertGreater(waited, 10)
         self.assertEqual(second["checks"], first.result()["checks"])
 
+    def test_task_lock_timeout_preserves_state_until_retry(self):
+        self.begin()
+        before = self.record.read_bytes()
+        with lifecycle.guard(self.record, False), patch.object(releases, "_LOCK_TIMEOUT", 0.2):
+            start = time.monotonic()
+            result = self.finish()
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertEqual(result["reason"], "task_lock_timeout")
+            self.assert_retained(result)
+            self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(self.finish()["status"], "removed")
+        self.assertEqual(self.host.removed, 1)
+
     def test_dirty_untracked_ignored_and_locked(self):
         self.begin()
         self.assertEqual(self.finish(accepted_head=None)["reason"], "accepted_head_required_or_changed")

@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import os
@@ -282,6 +283,34 @@ class ReleaseTests(Sandbox):
         with self.assertRaisesRegex(ValueError, "Links"):
             releases.install(self.source, self.home)
         self.assertFalse(self.home.exists())
+
+    def test_lock_error_other_than_contention_propagates(self):
+        self.home.mkdir()
+        operation = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        error = OSError(errno.EBADF, "bad descriptor")
+        with patch(operation, side_effect=error) as lock, self.assertRaises(OSError) as caught:
+            with releases._locked(self.home):
+                self.fail("Entered the critical section without the lock")
+        self.assertIs(caught.exception, error)
+        lock.assert_called_once()
+
+    def test_lock_released_on_exception_and_process_exit(self):
+        self.home.mkdir()
+        code = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from orca_pstack.releases import _locked\n"
+            "with _locked(Path(sys.argv[1])):\n"
+            "    os._exit(17)\n"
+        )
+        child = subprocess.run([sys.executable, "-B", "-c", code, str(self.home)],
+                               cwd=ROOT, capture_output=True, timeout=15)
+        self.assertEqual(child.returncode, 17, child.stderr)
+        with patch.object(releases, "_LOCK_TIMEOUT", 1):
+            with self.assertRaises(KeyboardInterrupt), releases._locked(self.home):
+                raise KeyboardInterrupt
+            with releases._locked(self.home):
+                self.assertTrue((self.home / ".release.lock").is_file())
 
     def test_competing_processes_keep_both_installations(self):
         second = self.source.parent / "second"

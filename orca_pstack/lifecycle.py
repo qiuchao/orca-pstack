@@ -1,6 +1,6 @@
 """Coordinator-owned temporary Orca workspaces."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -13,7 +13,7 @@ import tempfile
 
 from . import _dispatch_cli as cli
 from ._dispatch_cli import Refused
-from .releases import _locked, _mode
+from .releases import LockTimeout, _locked, _mode
 
 
 def record_path(state_dir, project, task):
@@ -23,11 +23,17 @@ def record_path(state_dir, project, task):
     return state_dir.resolve() / f"task-{key}.json"
 
 
+@contextmanager
 def guard(path, dry_run):
     if dry_run:
-        return nullcontext()
+        yield
+        return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return _locked(path.parent, path.stem + ".lock")
+    try:
+        with _locked(path.parent, path.stem + ".lock"):
+            yield
+    except LockTimeout as exc:
+        raise Refused("task_lock_timeout") from exc
 
 
 def save(path, record):

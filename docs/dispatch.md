@@ -22,7 +22,9 @@ Both default to a read-only preview. [CLI examples](../README.md#preview-and-sta
   creation evidence for manual review. An unknown creation stays reserved
   for reconciliation with the original Orca receipt.
 - `dispatch` joins each job before launch. All retries reuse its workspace.
-  A per-task OS lock serializes reservation and finish. A missing job or
+  A per-task OS lock serializes reservation and finish. A competing writer
+  waits up to 180 seconds for the lock, then reports `task_lock_timeout`.
+  Retry the same operation after the other writer exits. A missing job or
   uncertain start keeps the checkout. The Bot can also do a task directly
   in the checkout and accept the result with zero dispatched jobs.
 - Review the `finish` preview and pass `dry_run=False, accepted_head=sha,
