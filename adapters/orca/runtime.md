@@ -42,10 +42,43 @@ for any external effect. Keep secrets out of briefs, repositories and evidence.
    stays cancelled. Reconcile uncertain delivery with the original Orca run.
    On coordinator restart, use its durable task record to resume supervision.
 
+## Temporary Git workspaces
+
+For every enabled local Git project, use the following lifecycle by default
+when the task calls for a fresh temporary checkout. It applies equally to
+implementation, investigation and verification. Use the existing workspace
+for work on the user's current files, an explicitly selected workspace or a
+folder project. Treat it as borrowed throughout. Keep previews read-only.
+
+1. Keep the original enabled project, release, home, coordinator session and
+   a unique task key in the Bot task record. From the trusted checkout, use
+   `begin --task KEY --project PROJECT --release VERSION` to inspect the base.
+   For authorized work, add `--execute`. Use the returned workspace path for
+   this checkout. Keep configuration and project rules tied to PROJECT.
+2. Use `dispatch --task KEY` for every seat working there. Review each preview
+   and use its ID. Recover each job normally. Keep evidence, reports and the
+   coordinator's own working directory outside this checkout. Let Orca release
+   settled workers. Honor Keep open and user custody.
+3. As the owning coordinator, review all work and results before closing the
+   task. Preserve any required files outside the checkout. For code delivery,
+   verify and report the accepted commit and its retained local branch. For a
+   report-only task, verify the report and unchanged base. Check out-of-band
+   users and pending follow-ups too. Keep a workspace in use or in doubt.
+4. Run `finish --task KEY --project PROJECT --release VERSION`. Match the job
+   list and full head to the accepted work. As part of normal completion,
+   repeat with `--execute --accepted-head SHA`. Report `checks` and `evidence`.
+   For a worker still closing, recheck on the next wake after confirmed
+   release. After interruption resume the same task and command. Surface any
+   retention reason, unknown result or failed check with the workspace path.
+   Leave ambiguous resources for the owner. Avoid force, branch deletion,
+   directory removal and host cleanup rules.
+
 ## Worker
 
 Use the model and effort on the current Orca launch. Keep the assigned role,
 seat, target and installed paths throughout the task. Follow the operator's
 authorization for any further delegation. Report changes, checks, evidence,
 exit codes and gaps through the provided worker completion channel. The
-coordinator reviews the actual results and owns the final report.
+coordinator reviews the actual results and owns the final report and workspace
+removal. In a temporary checkout, report the final commit, clean up your own
+scratch files and preserve evidence outside the checkout before worker_done.

@@ -1,6 +1,49 @@
 # Native Orca dispatch and recovery
 
-Use Python 3.10+ with the coordinator's Orca CLI and a private, durable local state directory. The API targets an **existing local Orca workspace**. Set `project` to its root and `worktree` to `current` or its existing selector. For a Bot whose current workspace differs from the target, pass the exact selector from the workspace address. The backend checks `worktree show` against the resolved root, pins the returned address and ID, and uses `--environment local` on every command. Paired servers, SSH execution, missing execution-host evidence, cross-host retry and creation selectors are outside this API. A coordinator placing remote work needs the remote checkout, host-specific catalog and an accessible release there.
+Use Python 3.10+ with the coordinator's Orca CLI and a private, durable local state directory. Set `project` to an enabled local project. The backend checks `worktree show` against the resolved root, pins the returned address and ID, and uses `--environment local` on every command. A coordinator placing remote work needs the remote checkout, host-specific catalog and an accessible release there.
+
+## Temporary workspaces
+
+The Bot uses a unique task key for each temporary checkout. Keys start with
+an ASCII letter or digit and allow letters, digits, dots, underscores and
+hyphens up to 128 characters. Keep the same coordinator session, installation,
+release, project and key throughout. The original project supplies opt-in,
+policy and rules. Workers run inside the new checkout. For Python callers,
+pass `task=key` to dispatch and use `orca_pstack.lifecycle.begin` and
+`orca_pstack.dispatch.finish` with `(project, release, state_dir, key)`.
+Both default to a read-only preview. [CLI examples](../README.md#preview-and-start-work)
+
+- `begin` with `dry_run=False` reserves the key before calling native
+  `worktree create` from the enabled project's HEAD with setup skipped.
+  The private `task-*.json` record binds the creation receipt, local caller,
+  repository, immutable instance, branch and Git administrative directory.
+  Reuse the same key to resume a recorded creation. An unknown creation
+  stays reserved for reconciliation with the original Orca receipt.
+- `dispatch` joins each job before launch. All retries reuse its workspace.
+  A per-task OS lock serializes reservation and finish. A missing job or
+  uncertain start keeps the checkout. The Bot can also do a task directly
+  in the checkout and accept the result with zero dispatched jobs.
+- `finish` with `dry_run=False, accepted_head=sha` records the coordinator's
+  acceptance of the exact commit after review. It checks the live Task,
+  Dispatch, exit and release evidence, local worker inventory across Runs,
+  workspace activity, terminals and agents. Only an untouched startup shell
+  identified at creation can remain open. Keep the checkout for outside
+  users, including tools invisible to Orca. A changed branch, orphan commit,
+  locked tree, pending Git operation or tracked, untracked or ignored changes
+  stop removal. The Bot reports the reason and resumes the same task when safe.
+- The runtime rechecks before calling `worktree rm` with the pinned identity
+  on a host supporting branch retention. It checks the Orca selector and
+  inventory, Git registration, disk and retained branch. After interruption
+  retry the same finish. Partial removal stays `unconfirmed` for inspection.
+  Completed records answer repeated calls without touching a replacement.
+  Consult `orca skills get orca-cli --reference worktrees` for host details.
+
+## Borrowed workspaces
+
+To use a pre-existing workspace, omit the task key. Set `worktree` to
+`current` or the existing selector for the project. For a Bot whose current
+workspace differs from the target, use the exact selector from its address.
+These jobs carry no cleanup authority.
 
 ## Integration
 
@@ -68,6 +111,6 @@ Retries require matching Run, Task, latest Dispatch, workspace, launch configura
 
 ## State and concurrency
 
-Use the same `state_dir` across processes and restarts for a given project. SQLite stores job records in `dispatch.sqlite3`. The resolved project root and exact spec determine the job ID. Changing routes or the replay flag preserves that ID. Records contain the pinned routes, paths, hashes of the spec and worker file, Item, attempt IDs and receipts reduced to recovery evidence. Keep the directory private and outside version control.
+Use the same `state_dir` across processes and restarts for a given project. SQLite stores job records in `dispatch.sqlite3`. The resolved project root, exact spec and optional temporary task key determine the job ID. Changing routes or the replay flag preserves that ID. Records contain the pinned routes, paths, hashes of the spec and worker file, Item, attempt IDs and receipts reduced to recovery evidence. Keep the directory private and outside version control.
 
 Each start first commits a reservation with status `transport_unknown`. Concurrent writers compete on one unique job ID and record revision. Only the winner can invoke Orca. A crash during the CLI call leaves the reservation in place for manual reconciliation. A separate database or edited spec creates a separate identity, so use the original job for recovery. Reopening a cancelled or circuit-broken Task requires explicit user direction and the owning coordinator's Orca recovery workflow.

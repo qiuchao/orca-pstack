@@ -168,7 +168,7 @@ _COMPONENTS = ("orca_pstack", "config", "adapters/orca")
 _RUNTIME_FILES = (
     "orca_pstack/__init__.py", "orca_pstack/__main__.py", "orca_pstack/releases.py",
     "orca_pstack/runtime.py", "orca_pstack/policy.py", "orca_pstack/dispatch.py",
-    "orca_pstack/_dispatch_cli.py", "config/models.json",
+    "orca_pstack/_dispatch_cli.py", "orca_pstack/lifecycle.py", "config/models.json",
     "adapters/orca/runtime.md", "adapters/orca/bot.md",
 )
 _VERSION = re.compile("[0-9a-f]{64}")
@@ -198,13 +198,17 @@ def _snapshot(source: Path) -> _Release:
             if component == "config" and name.endswith(".json"):
                 json.loads(data.decode("utf-8"))
             files[path] = data
+    installed_version = source.parent.name == "versions" and _VERSION.fullmatch(source.name)
     for path in _RUNTIME_FILES:
+        # Already installed snapshots are bound to their original module list by the digest.
+        if installed_version and path == "orca_pstack/lifecycle.py":
+            continue
         if path not in files:
             raise ValueError(f"Missing release file: {path}")
     if os.path.lexists(source / "LICENSE"):
         files["LICENSE"] = _read(source / "LICENSE")
     version = _digest(files)
-    if source.parent.name == "versions" and _VERSION.fullmatch(source.name) and source.name != version:
+    if installed_version and source.name != version:
         raise ValueError(f"Installed release content does not match its ID: {source}")
     return _Release(files, [f"{UPSTREAM}/{name}" for name in lock["executables"]], version)
 
@@ -215,10 +219,10 @@ def verify(source: Path) -> None:
 
 
 @contextmanager
-def _locked(home: Path):
+def _locked(home: Path, name=".release.lock"):
     # Keep the same inode across writers. The OS releases the lock on process exit.
     _mode(home)
-    path = home / ".release.lock"
+    path = home / name
     if os.path.lexists(path):
         _mode(path)
     with path.open("a+b") as stream:

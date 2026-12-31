@@ -12,8 +12,18 @@ Copy the following rule into the Bot's instructions with those values filled in.
 > ordinary workflow. On error, report the diagnostic and stop pstack processing.
 > With `enabled: true`, read the absolute `adapter`, `rules` and `poteto_mode` paths
 > in the response. Keep `project` and `version` with the task. Use the same
-> checkout and home with `--project PROJECT --release VERSION` for its resolve
-> and dispatch commands. Save the preview's `job_id` and `preview_id`. For an
-> authorized start, repeat the reviewed dispatch with `--execute --preview-id
+> checkout and home with `--project PROJECT --release VERSION` throughout.
+> For fresh temporary Git work on every enabled project, including investigation
+> and verification, choose a unique task key. Record it with the task and run
+> `begin --task KEY --execute` once before starting work. Pass `--task KEY` to
+> every dispatch sharing the checkout. Keep existing and user-selected
+> workspaces on the borrowed dispatch path. Save each preview's `job_id` and
+> `preview_id`. For an authorized start, repeat the dispatch with `--execute --preview-id
 > PREVIEW_ID`. On a mismatch, obtain and review a fresh preview. On a wake,
 > inspect existing jobs with `recover --project PROJECT --job-id JOB_ID` first.
+> As part of delivery, from outside the temporary checkout, review all results,
+> preserve deliverables and evidence, and wait for all users to finish. Run
+> `finish --task KEY` and verify the returned jobs and full Git HEAD against
+> the work you accepted. Then run `finish --task KEY --accepted-head SHA --execute`
+> automatically before reporting completion. Report the checks or retention
+> reason. Follow the installed adapter on interruptions and pending release.

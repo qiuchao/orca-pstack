@@ -63,9 +63,22 @@ the example model IDs against the target agent catalogs and configure the
 permitted primary and backups in `.pstack/models.json`. Use `"fallbacks": []`
 for a role restricted to one model. See [model configuration](docs/configuration.md).
 
+For fresh Git work the Bot manages one temporary workspace per task by
+default, including investigations and verification. Set `TASK` to a unique
+coordinator key such as `review-42`. Keep `TARGET` set to the enabled project.
+Review the base first. Run the second command when creation is authorized.
+
+```sh
+python -B -m orca_pstack --home "$PStackDir" begin --project "$TARGET" --release "$VERSION" --task "$TASK"
+python -B -m orca_pstack --home "$PStackDir" begin --project "$TARGET" --release "$VERSION" --task "$TASK" --execute
+```
+
+For existing or user-selected workspaces and folder projects, skip `begin`
+and `finish` and omit `--task`. These workspaces remain with their owners.
+
 ```sh
 python -B -m orca_pstack --home "$PStackDir" resolve --project "$TARGET" --release "$VERSION" --role bug-fix
-python -B -m orca_pstack --home "$PStackDir" dispatch --project "$TARGET" --release "$VERSION" --role bug-fix --spec-file brief.txt
+python -B -m orca_pstack --home "$PStackDir" dispatch --project "$TARGET" --release "$VERSION" --task "$TASK" --role bug-fix --spec-file brief.txt
 ```
 
 Write the goal, scope, permissions and acceptance checks in the UTF-8 brief.
@@ -77,13 +90,31 @@ Save `job_id` for recovery and set `PREVIEW_ID` to the returned `preview_id`.
 To authorize that plan, repeat the same command with both execution flags.
 
 ```sh
-python -B -m orca_pstack --home "$PStackDir" dispatch --project "$TARGET" --release "$VERSION" --role bug-fix --spec-file brief.txt --execute --preview-id "$PREVIEW_ID"
+python -B -m orca_pstack --home "$PStackDir" dispatch --project "$TARGET" --release "$VERSION" --task "$TASK" --role bug-fix --spec-file brief.txt --execute --preview-id "$PREVIEW_ID"
 ```
 
 The live preflight checks availability again. If the requested work, effective
 routes, selected model or target changed, review a fresh preview. A direct
 `--execute` without a preview ID authorizes the live selection and its backups.
 Use `--replay-safe` only when repeating partially completed work is safe.
+
+## Deliver a task
+
+The owning Bot runs this step automatically from outside the temporary
+workspace once every worker and retry has settled and exited. Check the
+reports, job list and Git changes. Save evidence outside the checkout and
+set `ACCEPTED_HEAD` to the full commit ID reviewed for delivery. Report-only
+tasks normally use the original base. The local branch retains accepted code.
+
+```sh
+python -B -m orca_pstack --home "$PStackDir" finish --project "$TARGET" --release "$VERSION" --task "$TASK"
+python -B -m orca_pstack --home "$PStackDir" finish --project "$TARGET" --release "$VERSION" --task "$TASK" --accepted-head "$ACCEPTED_HEAD" --execute
+```
+
+Check `status`, `checks` and the private task record at `evidence`. A retained
+checkout has a `reason` such as an open session, an unaccepted change or
+ignored files. Recheck the same task after a pending worker release. See
+[workspace ownership and recovery](docs/dispatch.md#temporary-workspaces).
 
 ## Recover and upgrade
 

@@ -4,11 +4,13 @@ from pathlib import Path
 import re
 import sys
 
-from .dispatch import dispatch, recover
+from .dispatch import dispatch, finish, recover
+from .lifecycle import begin
 from .policy import project_root, routes, seat_counts
 
 
 CHECKED_DISPATCH = True
+TASK_WORKSPACES = True
 _WORKFLOWS = {
     "feature, refactoring": "poteto-mode/playbooks/feature.md",
     "bug-fix": "poteto-mode/playbooks/bug-fix.md",
@@ -78,7 +80,8 @@ def _kickoff(args, project, release, context):
         f"Read the Orca adapter at {context['adapter']}.",
         f"Read poteto-mode at {context['poteto_mode']}.",
         *(f"Read project rules at {path}." for path in context["rules"]),
-        f"Work in {project}. Follow applicable local rules for every edited path.",
+        ("Work only in the temporary Orca checkout where you started. The coordinator owns teardown."
+         if args.task else f"Work in {project}. Follow applicable local rules for every edited path."),
         f"Role {args.role}, seat {args.seat}. Follow {workflow}.",
     ]
     if args.role not in ("interrogate reviewers", "swarm workers"):
@@ -94,6 +97,11 @@ def _kickoff(args, project, release, context):
 def run(args, project: Path, release: Path, state_dir: Path) -> dict:
     if project_root(project) != project:
         raise ValueError("Project opt-in changed")
+    if args.command == "begin":
+        return begin(project, release, state_dir, args.task, dry_run=not args.execute)
+    if args.command == "finish":
+        return finish(project, release, state_dir, args.task, dry_run=not args.execute,
+                      accepted_head=args.accepted_head)
     if args.command == "recover":
         return recover(state_dir=state_dir, job_id=args.job_id, dry_run=not args.execute,
                        cause_changed_for=args.cause_changed_for)
@@ -112,7 +120,7 @@ def run(args, project: Path, release: Path, state_dir: Path) -> dict:
     if args.command == "resolve":
         return {"role": args.role, "seat": args.seat, "routes": candidates}
     spec = _kickoff(args, project, release, context)
-    return dispatch(project=project, release=release, routes=candidates, spec=spec,
+    return dispatch(project=project, release=release, routes=candidates, spec=spec, task=args.task,
                     worktree=args.worktree or f"path:{project}", state_dir=state_dir,
                     replay_safe=args.replay_safe, dry_run=not args.execute, item=args.item,
                     preview_id=args.preview_id)

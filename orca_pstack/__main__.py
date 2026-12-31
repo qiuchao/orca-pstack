@@ -16,7 +16,8 @@ def _parser():
     parser = argparse.ArgumentParser(prog="python -B -m orca_pstack", allow_abbrev=False)
     parser.add_argument("--home", type=Path, help="private install and job directory")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("install", "update", "rollback", "doctor", "context", "resolve", "dispatch", "recover"):
+    for name in ("install", "update", "rollback", "doctor", "context", "resolve",
+                 "begin", "dispatch", "recover", "finish"):
         cmd = commands.add_parser(name, allow_abbrev=False)
         cmd.add_argument("--home", type=Path, default=argparse.SUPPRESS)
         if name in ("install", "update"):
@@ -33,14 +34,20 @@ def _parser():
             cmd.add_argument("--seat", type=int, default=0)
             cmd.add_argument("--exclude", action="append", default=[], help="vendor, agent or model ID")
             cmd.add_argument("--author-vendor", help="required for a cross-judge")
-        if name in ("dispatch", "recover"):
-            cmd.add_argument("--execute", action="store_true", help="allow a start or retry")
+        if name in ("begin", "dispatch", "recover", "finish"):
+            cmd.add_argument("--execute", action="store_true", help="apply the operation")
+        if name in ("begin", "finish"):
+            cmd.add_argument("--task", required=True, help="unique coordinator task key")
+        if name == "finish":
+            cmd.add_argument("--accepted-head", help="full commit ID accepted for delivery")
         if name == "dispatch":
             cmd.add_argument("--preview-id", help="require the reviewed dispatch preview")
             spec = cmd.add_mutually_exclusive_group(required=True)
             spec.add_argument("--spec")
             spec.add_argument("--spec-file", type=Path, help="UTF-8 brief, or - for stdin")
-            cmd.add_argument("--worktree", help="existing Orca selector, defaults to path:<root>")
+            target = cmd.add_mutually_exclusive_group()
+            target.add_argument("--worktree", help="existing Orca selector, defaults to path:<root>")
+            target.add_argument("--task", help="join the temporary workspace opened by begin")
             cmd.add_argument("--playbook", help="poteto-mode playbook slug")
             cmd.add_argument("--item", type=int)
             cmd.add_argument("--replay-safe", action="store_true")
@@ -59,6 +66,8 @@ def _runtime(release: Path, args):
     spec.loader.exec_module(package)
     # Use a per-invocation namespace so concurrent previews never share a binding.
     runtime = runpy.run_module(name + ".runtime")
+    if (getattr(args, "task", None) is not None and not runtime.get("TASK_WORKSPACES")):
+        raise ValueError("This release predates task workspaces")
     if args.command in ("dispatch", "recover") and not runtime.get("CHECKED_DISPATCH"):
         # Older snapshots own their workflow and spec but lack the launch checks.
         from .dispatch import dispatch, recover

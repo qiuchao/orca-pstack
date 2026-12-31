@@ -135,6 +135,7 @@ class ReleaseTests(Sandbox):
             "orca_pstack/policy.py": b"# policy\n",
             "orca_pstack/dispatch.py": b"# dispatch\n",
             "orca_pstack/_dispatch_cli.py": b"# cli\n",
+            "orca_pstack/lifecycle.py": b"# lifecycle\n",
             "orca_pstack/__pycache__/local.pyc": b"cache",
             "config/defaults.json": b"{}",
             "config/models.json": b"{}",
@@ -218,7 +219,7 @@ class ReleaseTests(Sandbox):
         history = state.read_bytes()
         for name in ("orca_pstack/runtime.py", "adapters/orca/runtime.md", "adapters/orca/bot.md",
                      "orca_pstack/policy.py", "orca_pstack/dispatch.py", "orca_pstack/_dispatch_cli.py",
-                     "config/models.json"):
+                     "orca_pstack/lifecycle.py", "config/models.json"):
             entry = self.source / name
             original = entry.read_bytes()
             entry.unlink()

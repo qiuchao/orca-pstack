@@ -1,4 +1,4 @@
-"""Orca CLI boundary for local, existing workspaces."""
+"""Orca CLI boundary for local workspaces."""
 
 import json
 import os
@@ -45,7 +45,8 @@ def _call(project, *args, spec=None):
     try:
         process = subprocess.run(
             argv, cwd=project, input=spec.encode("utf-8") if spec is not None else None,
-            capture_output=True, timeout=90 if "worker-start" in args else 30,
+            capture_output=True, timeout=90 if args[:2] in (
+                ("orchestration", "worker-start"), ("worktree", "create"), ("worktree", "rm")) else 30,
         )
         reply = json.loads(process.stdout)
     except subprocess.TimeoutExpired:
@@ -83,7 +84,7 @@ def _rows(parent, key):
     return rows
 
 
-def workspace(project: Path, selector: str) -> dict:
+def worktree(project: Path, selector: str) -> dict:
     if not isinstance(selector, str) or not re.fullmatch(
         r"current|active|(?:identity|id|path|folder|name|issue|branch):[^\r\n\x00]+", selector
     ):
@@ -102,11 +103,16 @@ def workspace(project: Path, selector: str) -> dict:
     if (pinned.startswith("identity:") and pinned[9:] != identity.get("key")
             or pinned.startswith("id:") and pinned[3:] != tree["id"]):
         raise Refused("workspace_identity_mismatch")
+    return tree
+
+
+def workspace(project: Path, selector: str) -> dict:
+    tree = worktree(project, selector)
     path = tree.get("path")
     if (not isinstance(path, str) or not Path(path).is_absolute()
             or Path(path).resolve() != project or tree.get("isArchived") or tree.get("isBare")):
         raise Refused("workspace_mismatch")
-    return {"id": tree["id"], "selector": pinned}
+    return {"id": tree["id"], "selector": tree["address"]["worktree"]}
 
 
 def available(job, indexes):

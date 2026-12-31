@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 from . import _dispatch_cli as cli
+from . import lifecycle
 from ._dispatch_cli import Refused
 
 
@@ -123,7 +124,21 @@ def _start(path, job, index, spec=None):
     previous = job["attempts"][-1]["dispatch_id"] if job["attempts"] else None
     attempt = {"index": index, "retry_of": previous, "route": job["routes"][index]}
     reservation = dict(job, attempts=[*job["attempts"], attempt], status="transport_unknown")
-    _save(path, reservation)
+    if "task" in job:
+        # Join and reserve under the same lock as finish. The committed
+        # reservation blocks removal while worker-start is in flight.
+        record_path = Path(job["record"])
+        with lifecycle.guard(record_path, False):
+            record = lifecycle.load(record_path, Path(job["project"]), Path(job["release"]), job["task"])
+            if record["phase"] != "open" or record["workspace"] != job["workspace"]:
+                raise Refused("task_workspace_changed")
+            lifecycle.validate(Path(job["project"]), record)
+            if job["job_id"] not in record["jobs"]:
+                record["jobs"].append(job["job_id"])
+                lifecycle.save(record_path, record)
+            _save(path, reservation)
+    else:
+        _save(path, reservation)
     try:
         status = cli.start(reservation, spec)
     except cli.ProjectDisabled:
@@ -150,7 +165,7 @@ def _digest(spec):
     return sha256(spec.encode("utf-8")).hexdigest()
 
 
-def _classify(job):
+def _classify(job, *, finishing=False):
     task, show, dispatch = cli.inspect(job)
     worker, record = show["worker"], show["dispatch"]
     attempt = job["attempts"][-1]
@@ -176,6 +191,14 @@ def _classify(job):
     if task.get("status") == "failed":
         return "task_failed"
     if task.get("status") == "completed" and dispatch.get("status") == "completed":
+        if finishing and (observation.get("agentWait") or show.get("handedOnTo") or record.get("followedBy")
+                          or projection.get("attention", {}).get("requiresAction")
+                          or worker.get("keepOpen") or worker.get("startOptions", {}).get("keepOpen")
+                          or projection.get("liveness", {}).get("verdict") != "exited"
+                          or projection.get("resource", {}).get("state") != "released"
+                          or observation.get("status") in ("live", "unverifiable")
+                          or worker.get("helperStopError") or worker.get("helperWarning")):
+            raise Refused("worker_still_in_use:" + dispatch["id"])
         return "completed"
     liveness = projection.get("liveness")
     verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
@@ -213,7 +236,15 @@ def _classify(job):
 
 
 def _validate_target(job):
-    cli.require_project(Path(job["project"]))
+    project = Path(job["project"])
+    cli.require_project(project)
+    if "task" in job:
+        record = lifecycle.load(Path(job["record"]), project, Path(job["release"]), job["task"])
+        if (record["phase"] != "open" or job["job_id"] not in record["jobs"]
+                or record["workspace"] != job["workspace"]):
+            raise Refused("task_workspace_unavailable")
+        lifecycle.validate(project, record)
+        return
     target = job["workspace"]
     if cli.workspace(Path(job["project"]), target["selector"]) != target:
         raise Refused("workspace_changed")
@@ -275,7 +306,7 @@ def _monitor(path, job, dry_run, max_checks, interval, cause_changed_for):
 def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
              worktree: str, state_dir: Path, replay_safe: bool = False, dry_run: bool = True,
              max_checks: int = 0, interval: float = 2, item: int | None = None,
-             preview_id: str | None = None) -> dict:
+             preview_id: str | None = None, task: str | None = None) -> dict:
     """Preflight or submit once. Use recover() for further observations or retries."""
     job = {}
     try:
@@ -289,14 +320,25 @@ def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
         if not release.is_dir():
             raise Refused("invalid_directory")
         path = state_dir.resolve() / "dispatch.sqlite3"
-        key = _digest(json.dumps([str(project), spec]))
+        identity = [str(project), spec]
+        if task is not None:
+            record_path = lifecycle.record_path(state_dir, project, task)
+            identity.append(task)
+        key = _digest(json.dumps(identity))
         job = {"job_id": key, "project": str(project), "release": str(release),
                "worker_hash": _worker_digest(release, spec), "spec_hash": _digest(spec),
                "routes": _routes(routes), "replay_safe": replay_safe, "item": item, "attempts": []}
         existing = _load(path, key)
         if existing:
             return _result(existing, "duplicate", previous_status=existing["status"])
-        job["workspace"] = cli.workspace(project, worktree)
+        if task is None:
+            job["workspace"] = cli.workspace(project, worktree)
+        else:
+            record = lifecycle.load(record_path, project, release, task)
+            if record["phase"] != "open":
+                raise Refused("task_not_open")
+            lifecycle.validate(project, record)
+            job.update(task=task, record=str(record_path), workspace=record["workspace"])
         index = cli.available(job, range(len(routes)))
         cli.require_project(project)
         # Bind the full proposal without making a new job identity on config changes.
@@ -312,8 +354,47 @@ def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
         return _monitor(path, job, False, max_checks, interval, None)
     except Refused as exc:
         return _result(job, "blocked", reason=str(exc))
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         return _result(job, "blocked", reason="state_or_path_error")
+
+
+def _settled(state_dir, record):
+    pending = {}
+    for key in record["jobs"]:
+        job = _load(state_dir / "dispatch.sqlite3", key)
+        if not job or any(job.get(field) != record[field] for field in ("project", "release", "task", "workspace")):
+            raise Refused("unconfirmed_job:" + key)
+        if job["status"] not in ("completed", "ready"):
+            raise Refused("unfinished_job:" + job["status"])
+        status = _classify(job, finishing=True)
+        if status != "completed":
+            raise Refused("unfinished_job:" + status)
+        for attempt in job["attempts"]:
+            dispatch_id = attempt["dispatch_id"]
+            if dispatch_id in pending:
+                raise Refused("duplicate_dispatch")
+            outcome = "completed" if attempt is job["attempts"][-1] else "failed"
+            pending[dispatch_id] = (job["run_id"], job["task_id"], outcome)
+    return pending
+
+
+def finish(project: Path, release: Path, state_dir: Path, task: str, *,
+           dry_run=True, accepted_head=None) -> dict:
+    """The coordinator accepts all jobs together, once, outside the checkout."""
+    try:
+        if type(dry_run) is not bool:
+            raise Refused("invalid_options")
+        cli.require_project(project)
+        path = lifecycle.record_path(state_dir, project, task)
+        with lifecycle.guard(path, dry_run):
+            record = lifecycle.load(path, project, release, task)
+            result = lifecycle.close(project, record, path, accepted_head, dry_run,
+                                     lambda rec: _settled(path.parent, rec))
+            return dict(result, task=task, evidence=str(path))
+    except Refused as exc:
+        return dict(ok=False, status="retained", reason=str(exc))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+        return dict(ok=False, status="retained", reason="invalid_state_or_inventory")
 
 
 def recover(*, state_dir: Path, job_id: str, dry_run: bool = True, max_checks: int = 1,
@@ -326,9 +407,17 @@ def recover(*, state_dir: Path, job_id: str, dry_run: bool = True, max_checks: i
         job = _load(path, job_id)
         if job is None:
             return _result({}, "blocked", reason="job_not_found")
+        if "task" in job:
+            record_path = lifecycle.record_path(state_dir, job["project"], job["task"])
+            if str(record_path) != job["record"]:
+                raise Refused("task_scope_changed")
+            record = lifecycle.load(record_path, Path(job["project"]), Path(job["release"]), job["task"])
+            if record["phase"] == "removed" and job_id in record["jobs"]:
+                cli.require_project(Path(job["project"]))
+                return _result(job, "completed", cleanup="removed")
         _validate_target(job)
         return _monitor(path, job, dry_run, max_checks, interval, cause_changed_for)
     except Refused as exc:
         return _result(job, "blocked", reason=str(exc))
-    except (OSError, ValueError, sqlite3.Error):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         return _result(job, "blocked", reason="state_or_path_error")
