@@ -10,7 +10,7 @@ from .policy import project_root, routes, seat_counts
 
 
 CHECKED_DISPATCH = True
-TASK_WORKSPACES = True
+TASK_WORKSPACES = 2
 _WORKFLOWS = {
     "feature, refactoring": "poteto-mode/playbooks/feature.md",
     "bug-fix": "poteto-mode/playbooks/bug-fix.md",
@@ -101,7 +101,7 @@ def run(args, project: Path, release: Path, state_dir: Path) -> dict:
         return begin(project, release, state_dir, args.task, dry_run=not args.execute)
     if args.command == "finish":
         return finish(project, release, state_dir, args.task, dry_run=not args.execute,
-                      accepted_head=args.accepted_head)
+                      accepted_head=args.accepted_head, preview_id=args.preview_id)
     if args.command == "recover":
         return recover(state_dir=state_dir, job_id=args.job_id, dry_run=not args.execute,
                        cause_changed_for=args.cause_changed_for)

@@ -40,6 +40,7 @@ def _parser():
             cmd.add_argument("--task", required=True, help="unique coordinator task key")
         if name == "finish":
             cmd.add_argument("--accepted-head", help="full commit ID accepted for delivery")
+            cmd.add_argument("--preview-id", help="reviewed finish preview, required for removal")
         if name == "dispatch":
             cmd.add_argument("--preview-id", help="require the reviewed dispatch preview")
             spec = cmd.add_mutually_exclusive_group(required=True)
@@ -66,8 +67,8 @@ def _runtime(release: Path, args):
     spec.loader.exec_module(package)
     # Use a per-invocation namespace so concurrent previews never share a binding.
     runtime = runpy.run_module(name + ".runtime")
-    if (getattr(args, "task", None) is not None and not runtime.get("TASK_WORKSPACES")):
-        raise ValueError("This release predates task workspaces")
+    if getattr(args, "task", None) is not None and runtime.get("TASK_WORKSPACES") != 2:
+        raise ValueError("This release lacks creation identity or finish preview checks")
     if args.command in ("dispatch", "recover") and not runtime.get("CHECKED_DISPATCH"):
         # Older snapshots own their workflow and spec but lack the launch checks.
         from .dispatch import dispatch, recover

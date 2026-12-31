@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import tempfile
 
 from . import _dispatch_cli as cli
 from ._dispatch_cli import Refused
-from .releases import _locked
+from .releases import _locked, _mode
 
 
 def record_path(state_dir, project, task):
@@ -171,14 +172,17 @@ def _checkout(project, record, tree):
     if (Path(row["worktree"]) != path or row.get("branch") != branch or row.get("HEAD") != head
             or Path(root) != path or Path(common).resolve(strict=True) != Path(record["source"]["common"])
             or Path(admin).resolve(strict=True).parent != Path(common) / "worktrees"
-            or not (path / ".git").is_file() or (path / ".git").is_symlink()
+            or not stat.S_ISREG(_mode(path / ".git"))
             or Path((Path(admin) / "gitdir").read_text(encoding="utf-8").strip()) != path / ".git"
             or tree.get("head") != head or _git(path, "symbolic-ref", "HEAD") != branch):
         raise Refused("git_identity_changed")
-    return dict(target, admin=admin, directory_id=_file_id(path), admin_id=_file_id(Path(admin))), head
+    return dict(target, admin=admin, directory_id=_file_id(path), admin_id=_file_id(Path(admin)),
+                gitfile_id=_file_id(path / ".git")), head
 
 
 def validate(project, record):
+    if "gitfile_id" not in record.get("workspace", {}):
+        raise Refused("missing_creation_identity")
     check_source(project, record)
     target = record["workspace"]
     actual, head = _checkout(project, record, cli.worktree(project, target["selector"]))
@@ -207,21 +211,24 @@ def begin(project, release, state_dir, task, *, dry_run=True):
                                     "--no-parent", "--setup", "skip", "--base-branch", base,
                                     "--branch", name, "--name", name)
                 tree = cli._object(receipt, "worktree")
-                record.update(phase="created", creation=_creation(tree, record))
+                record["creation"] = _creation(tree, record)
+                # Persist the checkout and admin identities with the creation receipt.
+                # A restart may verify this evidence but cannot supply missing IDs.
+                workspace, head = _checkout(project, record, tree)
+                if head != base:
+                    raise Refused("unexpected_base")
+                record.update(phase="created", workspace=workspace)
                 save(path, record)
             record = load(path, project, release, task)
             if record["phase"] == "created" and not dry_run:
-                check_source(project, record)
-                tree = cli.worktree(project, record["creation"]["selector"])
-                workspace, head = _checkout(project, record, tree)
-                if head != record["base"]:
+                if validate(project, record) != record["base"]:
                     raise Refused("unexpected_base")
                 try:
-                    shell = _initial_shell(project, workspace)
+                    shell = _initial_shell(project, record["workspace"])
                 except Refused:
                     # A missing fingerprint disallows any live terminal at finish.
                     shell = None
-                record.update(phase="open", workspace=workspace, shell=shell)
+                record.update(phase="open", shell=shell)
                 save(path, record)
             if record["phase"] != "open":
                 raise Refused("task_" + record["phase"])
@@ -279,7 +286,7 @@ def _visible(project, target):
     rows = _inventory(project, ("worktree", "ps"), "worktrees", "--limit", "10000")
     return [row for row in rows if row.get("worktreeId") == target["id"]
             or row.get("identity", {}).get("key") == target["selector"][9:]
-            or Path(row["path"]).resolve() == Path(target["path"])
+            or Path(row["path"]).resolve().is_relative_to(Path(target["path"]))
             or (row.get("repoId") == target["repo"] and row.get("branch") == target["branch"])]
 
 
@@ -309,7 +316,33 @@ def _idle(project, record):
         raise Refused("terminal_in_use")
 
 
-def _clean(record, head):
+def _check_disk(root, tracked):
+    # Git can omit a nested .git directory or gitfile even with --ignored.
+    # Compare the actual files with the index after the last status call.
+    directories = [root]
+    try:
+        while directories:
+            directory = directories.pop()
+            if not stat.S_ISDIR(_mode(directory)) or directory.resolve(strict=True) != directory:
+                raise Refused("redirected_directory")
+            for entry in directory.iterdir():
+                mode = _mode(entry)
+                if entry.name.casefold() == ".git":
+                    if directory != root or not stat.S_ISREG(mode):
+                        raise Refused("nested_repository")
+                elif stat.S_ISDIR(mode):
+                    directories.append(entry)
+                elif not stat.S_ISREG(mode) or entry not in tracked:
+                    raise Refused("unexpected_disk_entry")
+                else:
+                    tracked.remove(entry)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise Refused("workspace_scan_failed") from exc
+    if tracked:
+        raise Refused("missing_tracked_files")
+
+
+def _clean(record, head, *, final=False):
     target = record["workspace"]
     root = Path(target["path"])
     if head != record["accepted_head"] or _git(root, "rev-parse", target["branch"]) != head:
@@ -317,22 +350,34 @@ def _clean(record, head):
     if Path.cwd().resolve().is_relative_to(root) or Path(record["release"]).is_relative_to(root):
         raise Refused("caller_inside_workspace")
     admin = Path(target["admin"])
+    # These refs and their logs disappear with the linked checkout. Even a
+    # ref pointing at the base can have an otherwise unreachable prior tip.
+    if (not _absent(admin / "reftable") or not _absent(admin / "logs" / "refs")
+            or (not _absent(admin / "refs") and any((admin / "refs").iterdir()))):
+        raise Refused("private_worktree_refs_or_logs")
     if any(entry.name.endswith(".lock") or entry.name in (
             "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "rebase-merge", "rebase-apply",
             "sequencer", "locked") for entry in admin.iterdir()):
         raise Refused("git_operation_in_progress")
+    tracked = set()
     for line in _git(root, "ls-files", "-v", "--stage", "-z").split("\0"):
         if line.startswith("H 160000 "):
             raise Refused("submodule_checkout")
         if line and not line.startswith("H "):
             raise Refused("hidden_index_changes")
+        if line:
+            tracked.add(root / line.partition("\t")[2])
     commits = _git(root, "reflog", "show", "--format=%H", "HEAD")
-    if _git(root, "rev-list", "--stdin", "--not", "--all", "--max-count=1", stdin=commits.encode()):
+    if _git(root, "rev-list", "--stdin", "--not", "--branches", "--tags", "--remotes",
+            "--max-count=1", stdin=commits.encode()):
         raise Refused("unreferenced_commit")
     changes = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
                    "--ignore-submodules=none")
     if changes:
         raise Refused({"!!": "ignored_files", "??": "untracked_files"}.get(changes[:2], "uncommitted_changes"))
+    if final and validate(Path(record["project"]), record) != head:
+        raise Refused("delivery_changed")
+    _check_disk(root, tracked)
 
 
 def _workers(project, run=None):
@@ -428,7 +473,16 @@ def _postcheck(project, record):
     return checks
 
 
-def close(project, record, path, accepted_head, dry_run, inspect_jobs):
+def _review(project, record, path, head, inspect_jobs):
+    pending, jobs = inspect_jobs(record)
+    check_workers(project, record["workspace"], pending)
+    _idle(project, record)
+    scope = [str(path), record["project"], record["release"], record["task"], record["source"],
+             record["workspace"], head, record["jobs"], jobs]
+    return sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest(), jobs
+
+
+def close(project, record, path, accepted_head, preview_id, dry_run, inspect_jobs):
     phase = record["phase"]
     if phase not in ("open", "removing", "removed"):
         raise Refused("task_" + phase)
@@ -451,16 +505,18 @@ def close(project, record, path, accepted_head, dry_run, inspect_jobs):
             raise Refused("delivery_changed")
         record["accepted_head"] = accepted_head or head
         _clean(record, head)
-        check_workers(project, target, inspect_jobs(record))
-        _idle(project, record)
+        proposal, jobs = _review(project, record, path, head, inspect_jobs)
         if dry_run:
-            return dict(ok=True, status="dry_run", head=head, jobs=record["jobs"], workspace=target)
-        record["phase"] = "removing"
+            return dict(ok=True, status="dry_run", head=head, jobs=record["jobs"], workspace=target,
+                        job_details=jobs, preview_id=proposal)
+        if proposal != preview_id:
+            raise Refused("finish_preview_mismatch")
+        record.update(phase="removing", accepted_preview=proposal)
         save(path, record)
         # A crash after the reservation is recoverable from the exact identity.
-        check_workers(project, target, inspect_jobs(record))
-        _idle(project, record)
-        _clean(record, validate(project, record))
+        if _review(project, record, path, head, inspect_jobs)[0] != proposal:
+            raise Refused("finish_preview_mismatch")
+        _clean(record, validate(project, record), final=True)
         try:
             cli._read(project, "worktree", "rm", "--worktree", target["selector"])
         except Refused as exc:

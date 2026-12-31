@@ -184,6 +184,7 @@ class LifecycleTests(unittest.TestCase):
         self.state = self.home / "jobs"
         self.params = self.project, self.release, self.state, "ticket-1"
         self.record = lifecycle.record_path(self.state, self.project, "ticket-1")
+        self.preview_id = None
         process = patch("subprocess.run", side_effect=self.host.run)
         process.start()
         self.addCleanup(process.stop)
@@ -192,9 +193,11 @@ class LifecycleTests(unittest.TestCase):
         result = lifecycle.begin(*self.params, dry_run=False)
         self.assertEqual(result["status"], "open", result)
         self.root = self.host.root
+        self.preview_id = dispatch.finish(*self.params)["preview_id"]
 
     def finish(self, **options):
-        return dispatch.finish(*self.params, **dict({"dry_run": False, "accepted_head": self.head}, **options))
+        reviewed = dict(dry_run=False, accepted_head=self.head, preview_id=self.preview_id)
+        return dispatch.finish(*self.params, **{**reviewed, **options})
 
     def invoke(self, command, *options, rc=0):
         args = [command, "--home", str(self.home), "--project", str(self.project), *options]
@@ -220,13 +223,15 @@ class LifecycleTests(unittest.TestCase):
         self.invoke("dispatch", "--role", "bug-fix", "--spec", "investigate", "--execute")
         before = self.record.read_bytes()
         self.assertEqual(self.invoke("recover", "--job-id", first["job_id"])["status"], "completed")
-        self.assertEqual(len(self.invoke("finish")["jobs"]), 2)
+        preview = self.invoke("finish")
+        self.assertEqual(len(preview["jobs"]), 2)
         self.assertEqual(before, self.record.read_bytes())
         self.assertEqual(self.host.removed, 0)
         self.host.workers[1]["terminalState"] = "retained"
         self.assertIn("release_unconfirmed", self.finish()["reason"])
         self.host.workers[1]["terminalState"] = "released"
-        result = self.invoke("finish", "--accepted-head", self.head, "--execute")
+        result = self.invoke("finish", "--accepted-head", self.head, "--preview-id", preview["preview_id"],
+                             "--execute")
         self.assertEqual(result["checks"], dict(disk=True, git=True, orca=True, branch_preserved=True))
         self.assertEqual(self.invoke("recover", "--job-id", first["job_id"])["cleanup"], "removed")
         self.assertEqual(self.host.removed, 1)
@@ -249,7 +254,13 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("unconfirmed", self.finish()["reason"])
         self.assertEqual(self.host.removed, 0)
         prior["verdict"] = "exited"
-        self.assertEqual(self.finish()["status"], "removed")
+        preview = self.invoke("finish")
+        attempts = preview["job_details"][job["job_id"]]["attempts"]
+        self.assertEqual(attempts, [retry["attempts"][0], dict(retry["attempts"][1], failure_count=1)])
+        self.invoke("recover", "--job-id", job["job_id"], "--execute")
+        self.assertEqual(self.finish(preview_id=preview["preview_id"])["reason"], "finish_preview_mismatch")
+        self.assertEqual(self.host.removed, 0)
+        self.assertEqual(self.finish(preview_id=self.invoke("finish")["preview_id"])["status"], "removed")
         self.assertEqual(self.host.created, 1)
 
     def test_concurrent_begin_finish_and_repeated_finish(self):
@@ -283,7 +294,8 @@ class LifecycleTests(unittest.TestCase):
         git(self.root, "commit", "--allow-empty", "-m", "delivery")
         head = self.host.target["head"] = git(self.root, "rev-parse", "HEAD")
         self.assertIn("accepted_head", self.finish()["reason"])
-        result = self.finish(accepted_head=head)
+        self.assertEqual(self.finish(accepted_head=head)["reason"], "finish_preview_mismatch")
+        result = self.finish(accepted_head=head, preview_id=self.invoke("finish")["preview_id"])
         self.assertEqual(result["status"], "removed", result)
         self.assertEqual(git(self.project, "rev-parse", self.host.target["branch"]), head)
 
@@ -470,7 +482,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(preview["jobs"], [])
         job = self.invoke("dispatch", "--role", "bug-fix", "--spec", "verify", "--execute")
         self.assertEqual(self.invoke("recover", "--job-id", job["job_id"])["status"], "completed")
-        self.assert_retained(self.finish(accepted_head=preview["head"]))
+        args = ("finish", "--accepted-head", preview["head"], "--execute")
+        for extra in ((), ("--preview-id", preview["preview_id"])):
+            refused = self.invoke(*args, *extra, rc=1)
+            self.assert_retained(refused)
+            self.assertEqual(refused["reason"], "finish_preview_mismatch")
+        fresh = self.invoke("finish")
+        self.assertEqual(fresh["head"], preview["head"])
+        self.assertEqual(fresh["jobs"], [job["job_id"]])
+        self.assertNotEqual(fresh["preview_id"], preview["preview_id"])
+        for _ in range(2):
+            self.assertEqual(self.invoke(*args, "--preview-id", fresh["preview_id"])["status"], "removed")
+        self.assertEqual(self.host.removed, 1)
 
     def test_risk_active_descendant(self):
         self.begin()
@@ -521,3 +544,63 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(lifecycle, "_git", writer):
             self.assert_retained(self.finish())
         self.assertEqual(late.read_text(), "keep")
+
+    def test_missing_creation_identity_cannot_be_backfilled(self):
+        self.begin()
+        record = json.loads(self.record.read_bytes())
+        del record["workspace"]["gitfile_id"]
+        lifecycle.save(self.record, record)
+        self.assertEqual(self.finish()["reason"], "missing_creation_identity")
+        del record["workspace"]
+        record["phase"] = "created"
+        lifecycle.save(self.record, record)
+        self.assertEqual(lifecycle.begin(*self.params, dry_run=False)["reason"], "missing_creation_identity")
+        self.assertEqual(self.host.removed, 0)
+        self.assertEqual(self.host.created, 1)
+
+    def test_incomplete_disk_scan_keeps_checkout(self):
+        self.begin()
+        original = Path.iterdir
+
+        def inaccessible(path):
+            if path == self.root / "src":
+                raise PermissionError
+            return original(path)
+
+        with patch.object(Path, "iterdir", inaccessible):
+            result = self.finish()
+        self.assert_retained(result)
+        self.assertEqual(result["reason"], "workspace_scan_failed")
+        self.assertEqual((self.root / "src/a").read_text(), "outer\n")
+
+    def test_workspace_scan_refuses_directory_link(self):
+        self.begin()
+        linked = self.root / "outside"
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(self.project), str(linked))
+        else:
+            linked.symlink_to(self.project, target_is_directory=True)
+        with self.assertRaisesRegex(lifecycle.Refused, "workspace_scan_failed"):
+            lifecycle._check_disk(self.root, {self.root / "src/a", self.root / ".gitignore"})
+        self.assertTrue(self.marker.is_file())
+        self.assertEqual(self.host.removed, 0)
+
+    def test_risk_gitfile_replaced_after_final_status(self):
+        self.begin()
+        run_git = lifecycle._git
+        gitfile = self.root / ".git"
+
+        def replace(root, *args, **kwargs):
+            result = run_git(root, *args, **kwargs)
+            if args[0] == "status" and json.loads(self.record.read_bytes())["phase"] == "removing":
+                original = gitfile.rename(self.base / "original-gitfile")
+                shutil.copyfile(original, gitfile)
+            return result
+
+        with patch.object(lifecycle, "_git", replace):
+            result = self.finish()
+        self.assert_retained(result)
+        self.assertEqual(result["reason"], "workspace_changed")
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.head)

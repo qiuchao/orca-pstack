@@ -360,6 +360,7 @@ def dispatch(*, project: Path, release: Path, routes: list[dict], spec: str,
 
 def _settled(state_dir, record):
     pending = {}
+    jobs = {}
     for key in record["jobs"]:
         job = _load(state_dir / "dispatch.sqlite3", key)
         if not job or any(job.get(field) != record[field] for field in ("project", "release", "task", "workspace")):
@@ -369,17 +370,18 @@ def _settled(state_dir, record):
         status = _classify(job, finishing=True)
         if status != "completed":
             raise Refused("unfinished_job:" + status)
+        jobs[key] = {field: job[field] for field in ("run_id", "task_id", "status", "revision", "attempts")}
         for attempt in job["attempts"]:
             dispatch_id = attempt["dispatch_id"]
             if dispatch_id in pending:
                 raise Refused("duplicate_dispatch")
             outcome = "completed" if attempt is job["attempts"][-1] else "failed"
             pending[dispatch_id] = (job["run_id"], job["task_id"], outcome)
-    return pending
+    return pending, jobs
 
 
 def finish(project: Path, release: Path, state_dir: Path, task: str, *,
-           dry_run=True, accepted_head=None) -> dict:
+           dry_run=True, accepted_head=None, preview_id=None) -> dict:
     """The coordinator accepts all jobs together, once, outside the checkout."""
     try:
         if type(dry_run) is not bool:
@@ -388,7 +390,7 @@ def finish(project: Path, release: Path, state_dir: Path, task: str, *,
         path = lifecycle.record_path(state_dir, project, task)
         with lifecycle.guard(path, dry_run):
             record = lifecycle.load(path, project, release, task)
-            result = lifecycle.close(project, record, path, accepted_head, dry_run,
+            result = lifecycle.close(project, record, path, accepted_head, preview_id, dry_run,
                                      lambda rec: _settled(path.parent, rec))
             return dict(result, task=task, evidence=str(path))
     except Refused as exc:

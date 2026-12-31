@@ -16,23 +16,32 @@ Both default to a read-only preview. [CLI examples](../README.md#preview-and-sta
 - `begin` with `dry_run=False` reserves the key before calling native
   `worktree create` from the enabled project's HEAD with setup skipped.
   The private `task-*.json` record binds the creation receipt, local caller,
-  repository, immutable instance, branch and Git administrative directory.
-  Reuse the same key to resume a recorded creation. An unknown creation
-  stays reserved for reconciliation with the original Orca receipt.
+  repository, immutable instance, branch and the filesystem identities of
+  the checkout directory, Git file and administrative directory. Reuse the
+  same key to resume a recorded creation. Keep older workspaces with missing
+  creation evidence for manual review. An unknown creation stays reserved
+  for reconciliation with the original Orca receipt.
 - `dispatch` joins each job before launch. All retries reuse its workspace.
   A per-task OS lock serializes reservation and finish. A missing job or
   uncertain start keeps the checkout. The Bot can also do a task directly
   in the checkout and accept the result with zero dispatched jobs.
-- `finish` with `dry_run=False, accepted_head=sha` records the coordinator's
-  acceptance of the exact commit after review. It checks the live Task,
+- Review the `finish` preview and pass `dry_run=False, accepted_head=sha,
+  preview_id=preview["preview_id"]` to accept it. The ID covers the task,
+  workspace, HEAD and the full job and retry records shown in `job_details`.
+  A missing or stale ID returns `finish_preview_mismatch`. Review the new
+  preview before retrying. The runtime checks the live Task,
   Dispatch, exit and release evidence, local worker inventory across Runs,
   workspace activity, terminals and agents. Only an untouched startup shell
   identified at creation can remain open. Keep the checkout for outside
   users, including tools invisible to Orca. A changed branch, orphan commit,
-  locked tree, pending Git operation or tracked, untracked or ignored changes
-  stop removal. The Bot reports the reason and resumes the same task when safe.
+  private worktree ref or log, nested repository or workspace, locked tree,
+  pending Git operation or tracked, untracked or ignored changes stop removal.
+  The disk scan also retains links, junctions and unreadable directories.
+  The Bot reports the reason and resumes the same task when safe.
 - The runtime rechecks before calling `worktree rm` with the pinned identity
-  on a host supporting branch retention. It checks the Orca selector and
+  on a host supporting branch retention. Keep external writers stopped
+  throughout delivery. An external process can still write between the last
+  disk scan and native removal. The runtime checks the Orca selector and
   inventory, Git registration, disk and retained branch. After interruption
   retry the same finish. Partial removal stays `unconfirmed` for inspection.
   Completed records answer repeated calls without touching a replacement.

@@ -23,7 +23,9 @@ Copy the following rule into the Bot's instructions with those values filled in.
 > inspect existing jobs with `recover --project PROJECT --job-id JOB_ID` first.
 > As part of delivery, from outside the temporary checkout, review all results,
 > preserve deliverables and evidence, and wait for all users to finish. Run
-> `finish --task KEY` and verify the returned jobs and full Git HEAD against
-> the work you accepted. Then run `finish --task KEY --accepted-head SHA --execute`
-> automatically before reporting completion. Report the checks or retention
+> `finish --task KEY` and verify the returned workspace, jobs, retries and full
+> Git HEAD. Save this finish preview's `preview_id` as FINISH_ID. Automatically
+> run `finish --task KEY --accepted-head SHA --preview-id FINISH_ID --execute`
+> before reporting completion. On `finish_preview_mismatch`, obtain a fresh
+> finish preview and review it again. Report the checks or retention
 > reason. Follow the installed adapter on interruptions and pending release.

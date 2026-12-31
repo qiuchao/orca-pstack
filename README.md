@@ -102,18 +102,21 @@ Use `--replay-safe` only when repeating partially completed work is safe.
 
 The owning Bot runs this step automatically from outside the temporary
 workspace once every worker and retry has settled and exited. Check the
-reports, job list and Git changes. Save evidence outside the checkout and
-set `ACCEPTED_HEAD` to the full commit ID reviewed for delivery. Report-only
-tasks normally use the original base. The local branch retains accepted code.
+reports and Git changes and save evidence outside the checkout. Run the
+first command and review the workspace, `jobs`, `job_details` and full `head`.
+Set `ACCEPTED_HEAD` to that commit and `FINISH_ID` to the same finish preview's
+`preview_id`. Report-only tasks normally use the original base. The local
+branch retains accepted code.
 
 ```sh
 python -B -m orca_pstack --home "$PStackDir" finish --project "$TARGET" --release "$VERSION" --task "$TASK"
-python -B -m orca_pstack --home "$PStackDir" finish --project "$TARGET" --release "$VERSION" --task "$TASK" --accepted-head "$ACCEPTED_HEAD" --execute
+python -B -m orca_pstack --home "$PStackDir" finish --project "$TARGET" --release "$VERSION" --task "$TASK" --accepted-head "$ACCEPTED_HEAD" --preview-id "$FINISH_ID" --execute
 ```
 
 Check `status`, `checks` and the private task record at `evidence`. A retained
 checkout has a `reason` such as an open session, an unaccepted change or
-ignored files. Recheck the same task after a pending worker release. See
+ignored files. On `finish_preview_mismatch`, review a fresh finish preview
+even when HEAD is unchanged. Recheck the same task after a pending worker release. See
 [workspace ownership and recovery](docs/dispatch.md#temporary-workspaces).
 
 ## Recover and upgrade

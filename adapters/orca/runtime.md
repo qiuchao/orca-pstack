@@ -64,9 +64,12 @@ folder project. Treat it as borrowed throughout. Keep previews read-only.
    verify and report the accepted commit and its retained local branch. For a
    report-only task, verify the report and unchanged base. Check out-of-band
    users and pending follow-ups too. Keep a workspace in use or in doubt.
-4. Run `finish --task KEY --project PROJECT --release VERSION`. Match the job
-   list and full head to the accepted work. As part of normal completion,
-   repeat with `--execute --accepted-head SHA`. Report `checks` and `evidence`.
+4. Run `finish --task KEY --project PROJECT --release VERSION`. Match the
+   workspace, `jobs`, `job_details` including retries and full `head` to the
+   accepted work. Save the finish preview's `preview_id` as FINISH_ID. As part
+   of normal completion, repeat with `--execute --accepted-head SHA --preview-id FINISH_ID`.
+   On `finish_preview_mismatch`, review a fresh finish preview, even for the
+   same commit. Report `checks` and `evidence`.
    For a worker still closing, recheck on the next wake after confirmed
    release. After interruption resume the same task and command. Surface any
    retention reason, unknown result or failed check with the workspace path.
