@@ -1,0 +1,35 @@
+{
+  "aliases": {
+    "codex": {"agent": "codex", "model": "gpt-5.5", "effort": "high", "vendor": "openai"},
+    "claude": {"agent": "claude", "model": "claude-opus-4-6", "effort": "high", "vendor": "anthropic"},
+    "gemini": {"agent": "gemini", "model": "gemini-3.1-pro-preview", "effort": "high", "vendor": "google"}
+  },
+  "roles": {
+    "feature, refactoring": {"primary": "codex", "fallbacks": ["claude", "gemini"]},
+    "bug-fix": {"primary": "codex", "fallbacks": ["claude", "gemini"]},
+    "perf-issue": {"primary": "codex", "fallbacks": ["gemini", "claude"]},
+    "hillclimb": {"primary": "codex", "fallbacks": ["claude", "gemini"]},
+    "judgment and prose": {"primary": "claude", "fallbacks": ["codex", "gemini"]},
+    "arena runners": {
+      "seats": {
+        "0": {"primary": "codex", "fallbacks": ["claude", "gemini"]},
+        "1": {"primary": "claude", "fallbacks": ["gemini", "codex"]},
+        "2": {"primary": "gemini", "fallbacks": ["codex", "claude"]}
+      }
+    },
+    "arena cross-judge pool": {
+      "seats": {
+        "0": {"primary": "claude", "fallbacks": ["gemini", "codex"]},
+        "1": {"primary": "gemini", "fallbacks": ["codex", "claude"]}
+      }
+    },
+    "swarm workers": {"primary": "codex", "fallbacks": ["gemini", "claude"]},
+    "interrogate reviewers": {
+      "seats": {
+        "0": {"primary": "codex", "fallbacks": ["gemini", "claude"]},
+        "1": {"primary": "claude", "fallbacks": ["codex", "gemini"]},
+        "2": {"primary": "gemini", "fallbacks": ["claude", "codex"]}
+      }
+    }
+  }
+}
